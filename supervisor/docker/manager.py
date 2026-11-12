@@ -838,7 +838,9 @@ class DockerAPI(CoreSysAttributes):
     async def _query_build_cache(self) -> dict[str, dict[str, Any]]:
         """Return build cache records by ID.
 
-        aiodocker has no wrapper for the disk usage endpoint.
+        aiodocker has no wrapper for the disk usage endpoint yet. Switch to
+        docker.system.df() once https://github.com/aio-libs/aiodocker/pull/1049
+        is released.
         """
         data = await self.docker._query_json(  # pylint: disable=protected-access
             "system/df", params={"type": "build-cache"}
