@@ -906,7 +906,7 @@ async def test_group_throttle(coresys: CoreSys):
     start = utcnow()
 
     # One call of each should work. The subsequent calls will be silently throttled due to period
-    with time_machine.travel(start):
+    with time_machine.travel(start, tick=False):
         await asyncio.gather(
             test1.execute(0), test1.execute(0), test2.execute(0), test2.execute(0)
         )
@@ -914,7 +914,7 @@ async def test_group_throttle(coresys: CoreSys):
     assert test2.call == 1
 
     # First call to each will work again since period cleared. Second throttled once more as they don't wait
-    with time_machine.travel(start + timedelta(milliseconds=100)):
+    with time_machine.travel(start + timedelta(milliseconds=100), tick=False):
         await asyncio.gather(
             test1.execute(0.1),
             test1.execute(0.1),
