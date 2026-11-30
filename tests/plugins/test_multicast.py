@@ -2,6 +2,8 @@
 
 import asyncio
 from contextlib import AbstractContextManager, nullcontext
+from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, PropertyMock, patch
 
 from awesomeversion import AwesomeVersion
@@ -25,6 +27,34 @@ from supervisor.exceptions import (
 )
 from supervisor.plugins.base import PluginBase
 from supervisor.plugins.multicast import PluginMulticast
+from supervisor.plugins.validate import SCHEMA_MULTICAST_CONFIG
+
+
+@pytest.mark.parametrize(
+    ("config", "enabled"),
+    [
+        pytest.param({}, False, id="new_installation"),
+        pytest.param({"version": "2025.08.0"}, True, id="installed"),
+        pytest.param(
+            {"version": "2025.08.0", "enabled": False}, False, id="installed_disabled"
+        ),
+        pytest.param({"enabled": True}, True, id="enabled_not_installed"),
+        pytest.param({"enabled": False}, False, id="disabled"),
+    ],
+)
+def test_config_enabled_default(config: dict[str, Any], enabled: bool):
+    """Test the plugin is enabled by default only where it is installed."""
+    assert SCHEMA_MULTICAST_CONFIG(config)["enabled"] is enabled
+
+
+async def test_disabled_on_new_installation(coresys: CoreSys, tmp_path: Path):
+    """Test the plugin is disabled when it has no configuration file yet."""
+    plugin = coresys.plugins.multicast
+
+    with patch.object(plugin, "_file", tmp_path / "multicast.json"):
+        await plugin.read_data()
+
+    assert plugin.enabled is False
 
 
 async def test_stats_not_running(coresys: CoreSys):

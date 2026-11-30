@@ -39,6 +39,7 @@ from supervisor.const import (
     ATTR_ADDONS,
     ATTR_APPS_CUSTOM_LIST,
     ATTR_DATE,
+    ATTR_ENABLED,
     ATTR_EXCLUDE_DATABASE,
     ATTR_FOLDERS,
     ATTR_HOMEASSISTANT,
@@ -630,6 +631,9 @@ async def coresys(
     coresys_obj._apps.data.save_data = AsyncMock()
     coresys_obj._store.save_data = AsyncMock()
     coresys_obj._mounts.save_data = AsyncMock()
+
+    # Without an installed version the multicast plugin defaults to disabled
+    coresys_obj.plugins.multicast._data[ATTR_ENABLED] = True
 
     # The API runner is never set up, tests listening on sockets build their own
     coresys_obj.api.sockets.register = AsyncMock()
