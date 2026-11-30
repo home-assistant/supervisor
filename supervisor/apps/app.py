@@ -1410,25 +1410,35 @@ class App(AppModel):
 
         last_state: AppState = self.state
         try:
-            # remove docker container and image but not app config
-            try:
-                await self.instance.remove()
-            except DockerError as err:
-                _LOGGER.error("Could not remove image for app %s: %s", self.slug, err)
-                raise AppUnknownError(app=self.slug) from err
+            # Span removal and build so layers the new image reuses are kept
+            async with (
+                self.sys_docker.release_build_cache()
+                if self.need_build
+                else nullcontext()
+            ):
+                # remove docker container and image but not app config
+                try:
+                    await self.instance.remove()
+                except DockerError as err:
+                    _LOGGER.error(
+                        "Could not remove image for app %s: %s", self.slug, err
+                    )
+                    raise AppUnknownError(app=self.slug) from err
 
-            try:
-                await self.instance.install(self.version, arch=arch)
-            except DockerBuildError as err:
-                _LOGGER.error("Could not build image for app %s: %s", self.slug, err)
-                raise AppBuildFailedUnknownError(app=self.slug) from err
-            except DockerRegistryAuthError:
-                raise
-            except DockerError as err:
-                _LOGGER.error(
-                    "Could not pull image to update app %s: %s", self.slug, err
-                )
-                raise AppUnknownError(app=self.slug) from err
+                try:
+                    await self.instance.install(self.version, arch=arch)
+                except DockerBuildError as err:
+                    _LOGGER.error(
+                        "Could not build image for app %s: %s", self.slug, err
+                    )
+                    raise AppBuildFailedUnknownError(app=self.slug) from err
+                except DockerRegistryAuthError:
+                    raise
+                except DockerError as err:
+                    _LOGGER.error(
+                        "Could not pull image to update app %s: %s", self.slug, err
+                    )
+                    raise AppUnknownError(app=self.slug) from err
 
             if self.app_store:
                 await self.sys_apps.data.update(self.app_store)

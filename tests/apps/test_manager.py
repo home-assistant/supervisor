@@ -544,6 +544,53 @@ async def test_rebuild(
     assert bool(start_task) is (status == "running")
 
 
+@pytest.mark.parametrize(
+    ("need_build", "cache_queries", "prune_calls"),
+    [
+        pytest.param(True, 2, [call(filters={"id": "^(dropped)$"})], id="local-build"),
+        pytest.param(False, 0, [], id="prebuilt-image"),
+    ],
+)
+@pytest.mark.usefixtures("tmp_supervisor_data", "path_extern")
+async def test_rebuild_prunes_build_cache(
+    coresys: CoreSys,
+    install_app_ssh: App,
+    build_cache_query: AsyncMock,
+    need_build: bool,
+    cache_queries: int,
+    prune_calls: list,
+):
+    """Test rebuild prunes only the layers of the old image the new one dropped."""
+    install_app_ssh.path_data.mkdir()
+    await install_app_ssh.load()
+    build_cache_query.side_effect = [
+        {
+            "BuildCache": [
+                {"ID": "dropped", "Shared": True, "InUse": False},
+                {"ID": "reused", "Shared": True, "InUse": False},
+            ]
+        },
+        {
+            "BuildCache": [
+                {"ID": "dropped", "Shared": False, "InUse": False},
+                {"ID": "reused", "Shared": True, "InUse": False},
+            ]
+        },
+    ]
+
+    with (
+        patch.object(DockerApp, "_build"),
+        patch.object(DockerInterface, "install"),
+        patch.object(DockerApp, "is_running", return_value=False),
+        patch.object(App, "need_build", new=PropertyMock(return_value=need_build)),
+    ):
+        await coresys.apps.rebuild(TEST_ADDON_SLUG, force=True)
+    await coresys.block_till_done()
+
+    assert build_cache_query.call_count == cache_queries
+    assert coresys.docker.images.prune_builds.call_args_list == prune_calls
+
+
 @pytest.mark.usefixtures("tmp_supervisor_data", "path_extern")
 async def test_start_wait_resolved_on_uninstall_in_startup(
     coresys: CoreSys,

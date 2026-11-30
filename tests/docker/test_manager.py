@@ -1,6 +1,8 @@
 """Test Docker manager."""
 
+from collections.abc import Callable
 from http import HTTPStatus
+import logging
 from pathlib import Path
 import re
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -493,41 +495,82 @@ async def test_repair_failures(coresys: CoreSys, caplog: pytest.LogCaptureFixtur
     assert f"Error for networks host prune: {missing_err!s}" in caplog.text
 
 
-def _cache_record(record_id: str, shared: bool, in_use: bool = False) -> dict:
+def _cache_record(
+    record_id: str, shared: bool, in_use: bool = False, record_type: str = "regular"
+) -> dict:
     """Return a build cache record as reported by Docker's disk usage endpoint."""
-    return {"ID": record_id, "Shared": shared, "InUse": in_use}
+    return {"ID": record_id, "Shared": shared, "InUse": in_use, "Type": record_type}
 
 
-async def test_release_build_cache(coresys: CoreSys, build_cache_query: AsyncMock):
+def _legacy_usage(records: list[dict]) -> dict:
+    """Return a disk usage response of Docker API before 1.52."""
+    return {"BuildCache": records}
+
+
+def _verbose_usage(records: list[dict]) -> dict:
+    """Return a verbose disk usage response of Docker API 1.52 and later."""
+    return {"BuildCacheUsage": {"TotalCount": len(records), "Items": records}}
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        pytest.param(_legacy_usage, id="legacy"),
+        pytest.param(_verbose_usage, id="build-cache-usage"),
+    ],
+)
+async def test_release_build_cache(
+    coresys: CoreSys,
+    build_cache_query: AsyncMock,
+    usage: Callable[[list[dict]], dict],
+):
     """Test only build cache released by the wrapped block is pruned."""
     build_cache_query.side_effect = [
-        {
-            "BuildCache": [
+        usage(
+            [
                 _cache_record("flipped", shared=True),
                 _cache_record("still_shared", shared=True),
                 _cache_record("stale", shared=False),
             ]
-        },
-        {
-            "BuildCache": [
+        ),
+        usage(
+            [
                 _cache_record("new", shared=False),
                 _cache_record("flipped", shared=False),
                 _cache_record("still_shared", shared=True),
                 _cache_record("stale", shared=False),
                 _cache_record("new_shared", shared=True),
                 _cache_record("in_use", shared=False, in_use=True),
+                _cache_record("mount", shared=False, record_type="exec.cachemount"),
             ]
-        },
+        ),
     ]
 
     async with coresys.docker.release_build_cache():
         pass
     await coresys.block_till_done()
 
-    build_cache_query.assert_called_with("system/df", params={"type": "build-cache"})
+    build_cache_query.assert_called_with(
+        "system/df", params={"type": "build-cache", "verbose": "1"}
+    )
     coresys.docker.images.prune_builds.assert_called_once_with(
         filters={"id": "^(new|flipped)$"}
     )
+
+
+async def test_release_build_cache_unknown_response(
+    coresys: CoreSys, build_cache_query: AsyncMock, caplog: pytest.LogCaptureFixture
+):
+    """Test a disk usage response without build cache records prunes nothing."""
+    build_cache_query.side_effect = [{}, {}]
+
+    with caplog.at_level(logging.DEBUG, logger="supervisor.docker.manager"):
+        async with coresys.docker.release_build_cache():
+            pass
+        await coresys.block_till_done()
+
+    coresys.docker.images.prune_builds.assert_not_called()
+    assert "Docker disk usage response has no build cache records" in caplog.text
 
 
 async def test_release_build_cache_on_error(

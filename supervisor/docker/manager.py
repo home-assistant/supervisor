@@ -52,6 +52,7 @@ from ..exceptions import (
 from ..utils.common import FileConfiguration
 from ..validate import SCHEMA_DOCKER_CONFIG
 from .const import (
+    BUILD_CACHE_TYPE_CACHE_MOUNT,
     DOCKER_HUB,
     DOCKER_HUB_LEGACY,
     LABEL_MANAGED,
@@ -843,9 +844,17 @@ class DockerAPI(CoreSysAttributes):
         is released.
         """
         data = await self.docker._query_json(  # pylint: disable=protected-access
-            "system/df", params={"type": "build-cache"}
+            "system/df", params={"type": "build-cache", "verbose": "1"}
         )
-        return {record["ID"]: record for record in data.get("BuildCache") or []}
+        # API 1.52+ lists records in BuildCacheUsage.Items, older ones in BuildCache
+        if "BuildCacheUsage" in data:
+            records = (data["BuildCacheUsage"] or {}).get("Items")
+        elif "BuildCache" in data:
+            records = data["BuildCache"]
+        else:
+            _LOGGER.debug("Docker disk usage response has no build cache records")
+            records = None
+        return {record["ID"]: record for record in records or []}
 
     async def _prune_released_build_cache(
         self, before: dict[str, dict[str, Any]]
@@ -861,12 +870,14 @@ class DockerAPI(CoreSysAttributes):
             return
 
         # Unused records that are new (failed builds, multi-stage intermediates)
-        # or that only a removed image was sharing
+        # or that only a removed image was sharing. Cache mounts are never
+        # shared but are kept so they can speed up the next build.
         released = [
             record_id
             for record_id, record in after.items()
             if not record["Shared"]
             and not record["InUse"]
+            and record.get("Type") != BUILD_CACHE_TYPE_CACHE_MOUNT
             and (record_id not in before or before[record_id]["Shared"])
         ]
         if released:

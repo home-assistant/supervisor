@@ -31,6 +31,9 @@ GITHUB_CONTAINER_REGISTRY = "ghcr.io"
 # disposition (i.e. no userspace handler ran). POSIX convention is 128 + signal.
 EXIT_CODE_SIGTERM_DEFAULT = 128 + signal.SIGTERM
 
+# Build cache record type of RUN --mount=type=cache mounts
+BUILD_CACHE_TYPE_CACHE_MOUNT = "exec.cachemount"
+
 
 class Capabilities(StrEnum):
     """Linux Capabilities."""
