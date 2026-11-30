@@ -112,7 +112,7 @@ async def test_api_network_interface_info_v2_unsupported_auth(
     """Test unsupported auth is reported, not hidden, in both state and config.
 
     Regression test for a bug caught in review: a stored profile whose auth
-    method Supervisor doesn't understand (WPA3/sae, wpa-eap, owe, ...) used
+    method Supervisor doesn't understand (wpa-eap, owe, ...) used
     to make `interface.wifi` (and therefore both `state.wifi` and
     `config.wifi`) `null` entirely - hiding the observed signal/SSID of an
     active connection along with the (partially understood) config.
@@ -590,6 +590,83 @@ async def test_api_network_update_config_v2_wifi_psk_required_for_new_profile(
     result = await resp.json()
     assert result["error_key"] == "host_network_wifi_psk_required_error"
     assert "psk is required when auth is wpa-psk" in result["message"]
+
+
+async def test_api_network_update_config_v2_wifi_sae(
+    api_client_v2: TestClient,
+    network_manager_service: NetworkManagerService,
+    coresys: CoreSys,
+):
+    """Test v2 PUT creates a WPA3-Personal (sae) profile."""
+    network_manager_service.AddAndActivateConnection.calls.clear()
+
+    config = {
+        "enabled": True,
+        "ipv4": {"method": "auto"},
+        "ipv6": {"method": "auto"},
+        "mdns": "default",
+        "llmnr": "default",
+        "wifi": {
+            "mode": "infrastructure",
+            "ssid": "MY_TEST",
+            "auth": "sae",
+            "psk": "myWifiPassword",
+        },
+    }
+
+    resp = await api_client_v2.put(
+        f"/v2/network/interfaces/{TEST_INTERFACE_WLAN_NAME}/config", json=config
+    )
+    assert resp.status == 200, await resp.text()
+
+    assert len(network_manager_service.AddAndActivateConnection.calls) == 1
+    settings = network_manager_service.AddAndActivateConnection.calls[0][0]
+    assert settings["802-11-wireless-security"]["key-mgmt"] == Variant("s", "sae")
+    assert settings["802-11-wireless-security"]["psk"] == Variant("s", "myWifiPassword")
+
+    await coresys.block_till_done()
+
+
+async def test_api_network_update_config_v2_wifi_psk_required_switching_to_sae(
+    api_client_v2: TestClient,
+    coresys: CoreSys,
+):
+    """Test switching an existing wpa-psk profile to sae requires a psk."""
+    resolved = await coresys.host.network.get_with_config(TEST_INTERFACE_WLAN_NAME)
+    resolved.interface.wifi = WifiConfig(
+        mode=WifiMode.INFRASTRUCTURE,
+        ssid=b"MY_TEST",
+        auth=AuthMethod.WPA_PSK,
+        psk=None,
+        signal=None,
+    )
+    existing = ResolvedInterface(
+        resolved.interface, has_profile=True, enabled=resolved.enabled
+    )
+
+    config = {
+        "enabled": True,
+        "ipv4": {"method": "auto"},
+        "ipv6": {"method": "auto"},
+        "mdns": "default",
+        "llmnr": "default",
+        "wifi": {
+            "mode": "infrastructure",
+            "ssid": "MY_TEST",
+            "auth": "sae",
+            "psk_set": True,
+        },
+    }
+
+    with patch.object(
+        coresys.host.network, "get_with_config", AsyncMock(return_value=existing)
+    ):
+        resp = await api_client_v2.put(
+            f"/v2/network/interfaces/{TEST_INTERFACE_WLAN_NAME}/config", json=config
+        )
+    assert resp.status == 400
+    result = await resp.json()
+    assert result["error_key"] == "host_network_wifi_psk_required_error"
 
 
 async def test_api_network_update_config_v2_wifi_psk_set_round_trip(

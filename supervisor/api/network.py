@@ -75,7 +75,7 @@ from ..host.configuration import (
     WifiConfig,
     ssid_to_str,
 )
-from ..host.const import AuthMethod, InterfaceType, WifiMode
+from ..host.const import PSK_AUTH_METHODS, AuthMethod, InterfaceType, WifiMode
 from .utils import api_process, api_validate
 
 _SCHEMA_IPV4_CONFIG = vol.Schema(
@@ -163,8 +163,10 @@ def _validate_wifi_config_v2(config: dict[str, Any]) -> dict[str, Any]:
         # must either supply a supported auth method or omit `wifi` entirely
         # to leave the existing profile untouched (see `update_config()`).
         raise vol.Invalid(f"{ATTR_AUTH} unsupported is read-only and cannot be set")
-    if config.get(ATTR_PSK) and config[ATTR_AUTH] != AuthMethod.WPA_PSK:
-        raise vol.Invalid(f"{ATTR_PSK} is only valid when {ATTR_AUTH} is wpa-psk")
+    if config.get(ATTR_PSK) and config[ATTR_AUTH] not in PSK_AUTH_METHODS:
+        raise vol.Invalid(
+            f"{ATTR_PSK} is only valid when {ATTR_AUTH} is wpa-psk or sae"
+        )
 
     return config
 
@@ -172,7 +174,7 @@ def _validate_wifi_config_v2(config: dict[str, Any]) -> dict[str, Any]:
 def _require_psk_for_wpa_psk(
     resolved: ResolvedInterface, wifi: dict[str, Any] | None
 ) -> None:
-    """Require a psk when (re)creating a wpa-psk profile, unless one is kept.
+    """Require a psk when (re)creating a wpa-psk/sae profile, unless one is kept.
 
     GET never returns the actual `psk` (only whether one is set, via
     `psk_set`), so a client echoing back a fetched config can't supply it.
@@ -184,11 +186,11 @@ def _require_psk_for_wpa_psk(
     report `psk_set: true` (inferred from `auth`), leaving a client with no
     signal to ever re-prompt for the secret.
     """
-    if not wifi or wifi[ATTR_AUTH] != AuthMethod.WPA_PSK or wifi.get(ATTR_PSK):
+    if not wifi or wifi[ATTR_AUTH] not in PSK_AUTH_METHODS or wifi.get(ATTR_PSK):
         return
 
     existing = resolved.interface.wifi if resolved.has_profile else None
-    if existing and existing.auth == AuthMethod.WPA_PSK:
+    if existing and existing.auth == wifi[ATTR_AUTH]:
         return
 
     raise HostNetworkWifiPskRequiredError
@@ -408,7 +410,7 @@ def interface_config_struct(resolved: ResolvedInterface) -> dict[str, Any] | Non
             ATTR_MODE: interface.wifi.mode,
             ATTR_SSID: ssid_to_str(interface.wifi.ssid),
             ATTR_AUTH: interface.wifi.auth,
-            ATTR_PSK_SET: interface.wifi.auth == AuthMethod.WPA_PSK,
+            ATTR_PSK_SET: interface.wifi.auth in PSK_AUTH_METHODS,
         }
         if interface.wifi
         else None,

@@ -385,11 +385,33 @@ def test_map_nm_wifi_wpa_psk_authentication():
     assert result.psk == "SecretPassword123"
 
 
+def test_map_nm_wifi_sae_authentication():
+    """Test _map_nm_wifi with WPA3-Personal (sae) authentication."""
+    mock_interface = Mock()
+    mock_interface.type = DeviceType.WIRELESS
+    mock_interface.settings = Mock()
+    mock_interface.settings.wireless_security = Mock()
+    mock_interface.settings.wireless_security.key_mgmt = "sae"
+    mock_interface.settings.wireless_security.psk = "SecretPassword123"
+    mock_interface.settings.wireless = Mock()
+    mock_interface.settings.wireless.ssid = b"SecureNetwork"
+    mock_interface.settings.wireless.mode = "infrastructure"
+    mock_interface.wireless = None
+    mock_interface.interface_name = "wlan0"
+
+    result = Interface._map_nm_wifi(mock_interface, mock_interface.settings)
+
+    assert result is not None
+    assert result.auth == AuthMethod.SAE
+    assert result.ssid == b"SecureNetwork"
+    assert result.psk == "SecretPassword123"
+
+
 def test_map_nm_wifi_unsupported_authentication():
     """Test _map_nm_wifi reports unsupported auth instead of hiding the profile.
 
     Regression test for a bug caught in review: an auth method Supervisor
-    doesn't understand (WPA3/sae, wpa-eap, owe, ...) used to make
+    doesn't understand (wpa-eap, owe, ...) used to make
     `_map_nm_wifi` return `None` entirely, hiding both the (partially
     understood) config *and* the independently observed signal/SSID of an
     active connection - `state.wifi` and `config.wifi` would both go `null`

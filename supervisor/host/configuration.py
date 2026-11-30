@@ -379,9 +379,12 @@ class Interface:
                 case "wpa-psk":
                     auth = AuthMethod.WPA_PSK
                     psk = settings.wireless_security.psk
+                case "sae":
+                    auth = AuthMethod.SAE
+                    psk = settings.wireless_security.psk
                 case _:
-                    # An auth method we don't understand (WPA3/sae, wpa-eap,
-                    # owe, ...) - report it as such (rather than hiding the
+                    # An auth method we don't understand (wpa-eap, owe, ...)
+                    # - report it as such (rather than hiding the
                     # profile/observed state entirely, see below) but leave
                     # `psk` unset; only refuse it on write.
                     _LOGGER.warning(

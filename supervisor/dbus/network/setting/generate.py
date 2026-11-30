@@ -323,6 +323,10 @@ def get_connection_from_interface(
                 wireless_security[CONF_ATTR_802_WIRELESS_SECURITY_KEY_MGMT] = Variant(
                     "s", "wpa-psk"
                 )
+            elif interface.wifi.auth == "sae":
+                wireless_security[CONF_ATTR_802_WIRELESS_SECURITY_KEY_MGMT] = Variant(
+                    "s", "sae"
+                )
 
             if interface.wifi.psk:
                 wireless_security[CONF_ATTR_802_WIRELESS_SECURITY_PSK] = Variant(
