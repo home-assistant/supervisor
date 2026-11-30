@@ -626,6 +626,7 @@ async def test_repository_file_error(
 
 async def test_store_data_changes_during_update(coresys: CoreSys, install_app_ssh: App):
     """Test store data changing for an app during an update does not cause errors."""
+    update_started = asyncio.Event()
     event = asyncio.Event()
     coresys.store.data.apps["local_ssh"]["image"] = "test_image"
     coresys.store.data.apps["local_ssh"]["version"] = AwesomeVersion("1.1.1")
@@ -634,6 +635,7 @@ async def test_store_data_changes_during_update(coresys: CoreSys, install_app_ss
         async def mock_update(_, version, image, *args, **kwargs):
             assert version == AwesomeVersion("1.1.1")
             assert image == "test_image"
+            update_started.set()
             await event.wait()
 
         with (
@@ -649,7 +651,9 @@ async def test_store_data_changes_during_update(coresys: CoreSys, install_app_ss
             )
 
     update_task = coresys.create_task(simulate_update())
-    await asyncio.sleep(0)
+    # The job conditions suspend before the update reads the store data
+    async with asyncio.timeout(10):
+        await update_started.wait()
 
     with patch.object(RepositoryLocal, "update", return_value=True):
         await coresys.store.reload()
