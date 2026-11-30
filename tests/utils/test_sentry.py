@@ -1,13 +1,52 @@
 """Unit tests for Sentry."""
 
+from collections.abc import Generator
+from functools import partial
+import logging
 import threading
+from typing import Any
 from unittest.mock import patch
 
+from aiohttp import web
+from aiohttp.test_utils import TestClient
 import pytest
+from pytest_aiohttp import AiohttpClient
+import sentry_sdk
+from sentry_sdk.envelope import Envelope
+from sentry_sdk.transport import Transport
 from sentry_sdk.worker import BackgroundWorker
 
 from supervisor.bootstrap import initialize_coresys, warning_handler
-from supervisor.utils.sentry import async_capture_message
+from supervisor.coresys import CoreSys
+from supervisor.utils.sentry import async_capture_message, close_sentry, init_sentry
+
+
+@pytest.fixture(name="sentry_items")
+def fixture_sentry_items(coresys: CoreSys) -> Generator[list[tuple[str, Any]]]:
+    """Initialize the real Sentry client and collect what it would send."""
+    items: list[tuple[str, Any]] = []
+
+    class CaptureTransport(Transport):
+        """Transport collecting envelope items instead of sending them."""
+
+        def capture_envelope(self, envelope: Envelope) -> None:
+            items.extend(
+                (item.type, item.payload.json) for item in envelope.items if item.type
+            )
+
+    coresys.config.diagnostics = True
+    with patch(
+        "supervisor.utils.sentry.sentry_sdk.init",
+        partial(sentry_sdk.init, transport=CaptureTransport),
+    ):
+        init_sentry(coresys)
+        try:
+            # Keep breadcrumbs from leaking between tests
+            with sentry_sdk.isolation_scope():
+                yield items
+                close_sentry()
+        finally:
+            sentry_sdk.get_global_scope().set_client(None)
 
 
 @pytest.mark.usefixtures("supervisor_name", "docker")
@@ -63,3 +102,99 @@ async def test_async_capture_message(capture_message):
     await async_capture_message("systemd unit failed", level="error")
 
     capture_message.assert_called_once_with("systemd unit failed", level="error")
+
+
+def _raise_with_locals() -> None:
+    """Raise with local variables which must and must not be scrubbed."""
+    psk = "secret-psk"  # noqa: F841 pylint: disable=unused-variable
+    access_token = "secret-token"  # noqa: F841 pylint: disable=unused-variable
+    body = {"wifi": {"ssid": "secret-ssid"}}  # noqa: F841 pylint: disable=unused-variable
+    slug = "core_ssh"  # noqa: F841 pylint: disable=unused-variable
+    raise ValueError("boom")
+
+
+def test_init_sentry_scrubs_stack_frame_variables(
+    sentry_items: list[tuple[str, Any]],
+):
+    """Test sensitive local variables are scrubbed from stack frames."""
+    with pytest.raises(ValueError, match="boom") as exc_info:
+        _raise_with_locals()
+    sentry_sdk.capture_exception(exc_info.value)
+
+    assert [item_type for item_type, _ in sentry_items] == ["event"]
+    frame_vars = sentry_items[0][1]["exception"]["values"][0]["stacktrace"]["frames"][
+        -1
+    ]["vars"]
+    assert frame_vars == {
+        "psk": "[Filtered]",
+        "access_token": "[Filtered]",
+        "body": {"wifi": {"ssid": "[Filtered]"}},
+        "slug": "'core_ssh'",
+    }
+
+
+def test_init_sentry_log_records(sentry_items: list[tuple[str, Any]]):
+    """Test log records become breadcrumbs or events but never Sentry logs."""
+    logger = logging.getLogger("supervisor.test_sentry")
+    logger.info("Info message")
+    logger.error("Error message")
+    logger.critical("Critical message")
+    sentry_sdk.flush()
+
+    assert [item_type for item_type, _ in sentry_items] == ["event"]
+    event = sentry_items[0][1]
+    assert event["logentry"]["message"] == "Critical message"
+    assert [crumb["message"] for crumb in event["breadcrumbs"]["values"]] == [
+        "Info message",
+        "Error message",
+    ]
+
+
+def test_init_sentry_message_without_stacktrace(sentry_items: list[tuple[str, Any]]):
+    """Test message events carry no stack trace which would change grouping."""
+    sentry_sdk.capture_message("Unknown value", level="warning")
+
+    assert [item_type for item_type, _ in sentry_items] == ["event"]
+    event = sentry_items[0][1]
+    assert event["message"] == "Unknown value"
+    assert "threads" not in event
+
+
+async def test_init_sentry_request_data(
+    aiohttp_client: AiohttpClient, sentry_items: list[tuple[str, Any]]
+):
+    """Test sensitive request headers, query parameters and body are scrubbed."""
+
+    async def handler(request: web.Request) -> web.Response:
+        await request.json()
+        raise RuntimeError("boom")
+
+    app = web.Application()
+    app.router.add_post("/backups/new/full", handler)
+    client: TestClient = await aiohttp_client(app)
+
+    resp = await client.post(
+        "/backups/new/full?token=secret&plain=1",
+        json={"name": "My backup", "password": "secret"},
+        headers={
+            "Authorization": "Bearer secret",
+            "X-Supervisor-Token": "secret",
+            "X-Hassio-Key": "secret",
+            "X-Forwarded-For": "203.0.113.7",
+            "X-Hass-Source": "core.handler",
+        },
+    )
+    assert resp.status == 500
+
+    request = next(
+        payload["request"]
+        for item_type, payload in sentry_items
+        if item_type == "event"
+    )
+    assert request["headers"]["Authorization"] == "[Filtered]"
+    assert request["headers"]["X-Supervisor-Token"] == "[Filtered]"
+    assert request["headers"]["X-Hassio-Key"] == "[Filtered]"
+    assert request["headers"]["X-Forwarded-For"] == "[Filtered]"
+    assert request["headers"]["X-Hass-Source"] == "core.handler"
+    assert request["query_string"] == "token=%5BFiltered%5D&plain=1"
+    assert request["data"] == '{"name": "My backup", "password": "[Filtered]"}'

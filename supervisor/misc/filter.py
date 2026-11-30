@@ -2,15 +2,16 @@
 
 from dataclasses import asdict
 import ipaddress
+import json
 import logging
 import os
 import re
-from typing import cast
+from typing import Any, cast
 
 from aiohttp import hdrs
 from sentry_sdk.types import Event, Hint
 
-from ..const import DOCKER_IPV4_NETWORK_MASK, HEADER_TOKEN, HEADER_TOKEN_OLD, CoreState
+from ..const import DOCKER_IPV4_NETWORK_MASK, CoreState
 from ..coresys import CoreSys
 from ..exceptions import APITooManyRequests, AppConfigurationError
 from ..utils import check_exception_chain
@@ -19,6 +20,23 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 RE_URL: re.Pattern = re.compile(r"(\w+:\/\/)(.*\.\w+)(.*)")
 RE_URL_CREDENTIALS: re.Pattern = re.compile(r"(?<=://)[^/@\s]+@")
+
+FILTERED = "[Filtered]"
+# Matched as case-insensitive substrings of the key
+SENSITIVE_KEY_TERMS = (
+    "auth",
+    "credential",
+    "key",
+    "passwd",
+    "password",
+    "psk",
+    "pwd",
+    "secret",
+    "session",
+    "ssid",
+    "token",
+    "username",
+)
 
 
 def sanitize_host(host: str) -> str:
@@ -49,6 +67,33 @@ def sanitize_url(url: str) -> str:
 def sanitize_url_credentials(text: str) -> str:
     """Return text with userinfo credentials removed from any URLs."""
     return RE_URL_CREDENTIALS.sub("", text)
+
+
+def sanitize_sensitive_data(data: Any) -> Any:
+    """Return data with the values of sensitive keys removed at any depth."""
+    if isinstance(data, dict):
+        return {
+            key: FILTERED
+            if isinstance(key, str)
+            and any(term in key.lower() for term in SENSITIVE_KEY_TERMS)
+            else sanitize_sensitive_data(value)
+            for key, value in data.items()
+        }
+    if isinstance(data, list):
+        return [sanitize_sensitive_data(item) for item in data]
+    return data
+
+
+def sanitize_request_body(body: str) -> str:
+    """Return a JSON request body with the values of sensitive keys removed.
+
+    A body which is not JSON cannot be sanitized by key and is removed.
+    """
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return FILTERED
+    return json.dumps(sanitize_sensitive_data(data))
 
 
 def filter_data(coresys: CoreSys, event: Event, hint: Hint) -> Event | None:
@@ -88,6 +133,17 @@ def filter_data(coresys: CoreSys, event: Event, hint: Hint) -> Event | None:
     for crumb in cast(dict, event.get("breadcrumbs", {})).get("values", []):
         if crumb.get("message"):
             crumb["message"] = sanitize_url_credentials(crumb["message"])
+
+    # API request bodies and the local variables holding them can contain
+    # passwords and other user-supplied secrets.
+    for exc_entry in cast(dict, event.get("exception", {})).get("values", []):
+        for frame in exc_entry.get("stacktrace", {}).get("frames", []):
+            if frame_vars := frame.get("vars"):
+                frame["vars"] = sanitize_sensitive_data(frame_vars)
+
+    request = cast(dict, event.get("request", {}))
+    if isinstance(body := request.get("data"), str):
+        request["data"] = sanitize_request_body(body)
 
     event.setdefault("extra", {}).update({"os.environ": dict(os.environ)})
     event.setdefault("user", {}).update({"id": coresys.machine_id})
@@ -190,17 +246,13 @@ def filter_data(coresys: CoreSys, event: Event, hint: Hint) -> Event | None:
         }
     )
 
-    if request := event.get("request"):
+    if request:
         if request.get("url"):
             request["url"] = sanitize_url(cast(str, request["url"]))
 
         if headers := cast(dict, request.get("headers")):
             if hdrs.REFERER in headers:
                 headers[hdrs.REFERER] = sanitize_url(headers[hdrs.REFERER])
-            if HEADER_TOKEN in headers:
-                headers[HEADER_TOKEN] = "XXXXXXXXXXXXXXXXXXX"
-            if HEADER_TOKEN_OLD in headers:
-                headers[HEADER_TOKEN_OLD] = "XXXXXXXXXXXXXXXXXXX"
             if hdrs.HOST in headers:
                 headers[hdrs.HOST] = sanitize_host(headers[hdrs.HOST])
             if hdrs.X_FORWARDED_HOST in headers:

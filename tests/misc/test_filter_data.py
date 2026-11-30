@@ -14,7 +14,7 @@ from supervisor.exceptions import (
     GithubContainerRegistryRateLimitExceeded,
     SupervisorUpdateError,
 )
-from supervisor.misc.filter import filter_data
+from supervisor.misc.filter import filter_data, sanitize_request_body
 from supervisor.resolution.const import (
     ContextType,
     IssueType,
@@ -350,3 +350,78 @@ async def test_images_report(coresys):
 
     assert "issues" in event["contexts"]["resolution"]
     assert event["contexts"]["host"]["images"] == ["my/test:image"]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        pytest.param(
+            '{"name": "My backup", "password": "secret"}',
+            '{"name": "My backup", "password": "[Filtered]"}',
+            id="top-level",
+        ),
+        pytest.param(
+            '{"registries": {"ghcr.io": {"username": "me", "password": "secret"}}}',
+            '{"registries": {"ghcr.io": {"username": "[Filtered]", "password": "[Filtered]"}}}',
+            id="nested",
+        ),
+        pytest.param(
+            '{"wifi": {"mode": "infrastructure", "SSID": "home", "psk": "secret"}}',
+            '{"wifi": {"mode": "infrastructure", "SSID": "[Filtered]", "psk": "[Filtered]"}}',
+            id="case-insensitive",
+        ),
+        pytest.param(
+            '[{"access_token": "secret"}, {"slug": "core_ssh"}]',
+            '[{"access_token": "[Filtered]"}, {"slug": "core_ssh"}]',
+            id="list",
+        ),
+        pytest.param('{"diagnostics": true}', '{"diagnostics": true}', id="harmless"),
+        pytest.param("username=me&password=secret", "[Filtered]", id="not-json"),
+    ],
+)
+def test_sanitize_request_body(body: str, expected: str):
+    """Test sensitive values are removed from request bodies."""
+    assert sanitize_request_body(body) == expected
+
+
+async def test_sanitize_sensitive_event_data(coresys: CoreSys):
+    """Test request body and local variables are sanitized in events."""
+    coresys.config.diagnostics = True
+    event = {
+        "exception": {
+            "values": [
+                {
+                    "value": "boom",
+                    "stacktrace": {
+                        "frames": [
+                            {"function": "no_vars"},
+                            {
+                                "function": "handler",
+                                "vars": {
+                                    "password": "'secret'",
+                                    "body": {"password": "'secret'", "name": "'x'"},
+                                    "slug": "'core_ssh'",
+                                },
+                            },
+                        ]
+                    },
+                }
+            ]
+        },
+        "request": {"data": '{"password": "secret"}'},
+    }
+
+    filtered = filter_data(coresys, event, {})
+
+    assert filtered["exception"]["values"][0]["stacktrace"]["frames"] == [
+        {"function": "no_vars"},
+        {
+            "function": "handler",
+            "vars": {
+                "password": "[Filtered]",
+                "body": {"password": "[Filtered]", "name": "'x'"},
+                "slug": "'core_ssh'",
+            },
+        },
+    ]
+    assert filtered["request"]["data"] == '{"password": "[Filtered]"}'
