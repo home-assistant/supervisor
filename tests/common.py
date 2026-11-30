@@ -52,6 +52,9 @@ def force_app_state(app: App, state: AppState) -> None:
             container_state = ContainerState.STOPPED
         case AppState.STARTED:
             container_state = ContainerState.HEALTHY
+        case AppState.STOPPING:
+            container_state = ContainerState.HEALTHY
+            app._stopping = True
         case AppState.STARTUP:
             container_state = ContainerState.RUNNING
             # STARTUP only resolves from RUNNING when the container has a
@@ -277,6 +280,11 @@ def get_job_decorator(func) -> Job:
 def reset_last_call(func, group: str | None = None) -> None:
     """Reset last call for a function using the Job decorator."""
     get_job_decorator(func).set_last_call(datetime.min, group)
+
+
+def reset_rate_limited_calls(func, group: str | None = None) -> None:
+    """Reset rate limited calls for a function using the Job decorator."""
+    get_job_decorator(func).set_rate_limited_calls([], group)
 
 
 def is_in_list(a: list, b: list):

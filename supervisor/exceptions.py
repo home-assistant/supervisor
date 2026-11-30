@@ -1041,6 +1041,10 @@ class AppConfigurationInvalidError(AppConfigurationError, APIError):
         super().__init__(None, logger)
 
 
+class AppConfigurationDeviceMissingError(AppConfigurationInvalidError):
+    """Raise if app configuration is invalid only because a device is missing."""
+
+
 class AppBootConfigCannotChangeError(AppsError, APIError):
     """Raise if user attempts to change app boot config when it can't be changed."""
 
@@ -1396,6 +1400,10 @@ class HostServiceError(HostError):
 
 class HostJournalGatewaydConnectionError(HostServiceError, APIError):
     """Connection to systemd-journal-gatewayd failed."""
+
+
+class HostJournalGatewaydRequestError(HostServiceError, APIError):
+    """systemd-journal-gatewayd rejected the request as invalid."""
 
 
 class HostAppArmorError(HostError):

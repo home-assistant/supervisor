@@ -1,7 +1,7 @@
 """Test Home Assistant Apps."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 import errno
 from http import HTTPStatus
@@ -10,7 +10,7 @@ import os
 from pathlib import Path, PurePath
 from tarfile import TarFile
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, call, patch
 
 import aiodocker
 from aiodocker.containers import DockerContainer
@@ -20,12 +20,22 @@ from securetar import SecureTarArchive, SecureTarFile
 
 from supervisor.api.sockets import SocketRegistry
 from supervisor.apps.app import App
-from supervisor.apps.const import AppBackupMode
+from supervisor.apps.const import (
+    WATCHDOG_MAX_ATTEMPTS,
+    WATCHDOG_RETRY_SECONDS,
+    AppBackupMode,
+    AppOperation,
+    AppOperationInitiator,
+)
 from supervisor.apps.model import AppModel, read_in_repository, resolve_in_repository
+from supervisor.apps.options import AppOptions
+from supervisor.apps.validate import SCHEMA_APP_USER
 from supervisor.const import (
     ATTR_ADVANCED,
+    ATTR_IMAGE,
     ATTR_LOCATION,
     ATTR_PORTS,
+    ATTR_SLUG,
     AppBoot,
     AppState,
     BusEvent,
@@ -34,10 +44,13 @@ from supervisor.const import (
 from supervisor.coresys import CoreSys
 from supervisor.docker.app import DockerApp
 from supervisor.docker.const import ContainerState
+from supervisor.docker.interface import DockerInterface
 from supervisor.docker.manager import CommandReturn, DockerAPI
 from supervisor.docker.monitor import DockerContainerStateEvent
 from supervisor.exceptions import (
     APISocketListenError,
+    AppConfigurationDeviceMissingError,
+    AppConfigurationInvalidError,
     AppFileReadError,
     AppNotRunningError,
     AppNotSupportedArchitectureError,
@@ -65,6 +78,7 @@ from supervisor.hardware.helper import HwHelper
 from supervisor.homeassistant.api import APIState
 from supervisor.homeassistant.const import WSType
 from supervisor.ingress import Ingress
+from supervisor.jobs.const import JOB_GROUP_APP
 from supervisor.resolution.const import (
     ContextType,
     IssueType,
@@ -83,8 +97,22 @@ from tests.common import (
     force_app_state,
     get_fixture_path,
     is_in_list,
+    reset_rate_limited_calls,
 )
 from tests.const import TEST_ADDON_SLUG
+
+_ALL_BACKOFF_SLEEPS = [
+    call(WATCHDOG_RETRY_SECONDS << i) for i in range(WATCHDOG_MAX_ATTEMPTS - 1)
+]
+
+
+@pytest.fixture(autouse=True)
+def reset_watchdog_rate_limit() -> None:
+    """Reset the app watchdog rate limit, which outlives each test."""
+    reset_rate_limited_calls(
+        App._restart_after_problem,  # pylint: disable=protected-access
+        JOB_GROUP_APP.format(slug=TEST_ADDON_SLUG),
+    )
 
 
 async def _fire_test_event(
@@ -202,14 +230,25 @@ async def test_app_state_listener(coresys: CoreSys, install_app_ssh: App) -> Non
 
 
 @pytest.mark.parametrize(
-    ("websocket_v2_enabled", "expected_event"),
-    [(False, "addon"), (True, "app")],
+    ("websocket_v2_enabled", "expected_data"),
+    [
+        pytest.param(
+            False,
+            lambda app: {
+                "event": "addon",
+                "slug": TEST_ADDON_SLUG,
+                "state": AppState.STARTED,
+            },
+            id="v1",
+        ),
+        pytest.param(True, lambda app: {"event": "app"} | app.status, id="v2"),
+    ],
 )
 async def test_app_state_event_name_compatibility(
     install_app_ssh: App,
     ha_ws_client: AsyncMock,
     websocket_v2_enabled: bool,
-    expected_event: str,
+    expected_data: Callable[[App], dict[str, Any]],
 ) -> None:
     """Test app state event uses legacy/new metadata based on WS v2 feature flag."""
     install_app_ssh.sys_config.set_feature_flag(
@@ -232,11 +271,7 @@ async def test_app_state_event_name_compatibility(
     ha_ws_client.async_send_command.assert_any_call(
         {
             "type": WSType.SUPERVISOR_EVENT,
-            "data": {
-                "event": expected_event,
-                "slug": TEST_ADDON_SLUG,
-                "state": AppState.STARTED,
-            },
+            "data": expected_data(install_app_ssh),
         }
     )
 
@@ -246,7 +281,6 @@ async def test_app_state_event_name_compatibility(
     [
         pytest.param(AppState.ERROR, id="error"),
         pytest.param(AppState.STOPPED, id="stopped"),
-        pytest.param(AppState.STARTUP, id="startup"),
     ],
 )
 async def test_app_not_started_pushes_next_discovery_send(
@@ -335,6 +369,30 @@ async def test_app_stopped_during_discovery_push_pushes_next_send(
     websession.request.assert_called_once()
 
 
+async def test_app_discovery_send_while_stopped_pushes_next_send(
+    coresys: CoreSys,
+    install_app_ssh: App,
+    websession: MagicMock,
+) -> None:
+    """Test the next send is pushed if the app sent while it was not started.
+
+    The request of an app can reach Supervisor after Supervisor saw its container stop.
+    """
+    coresys.homeassistant.api._ensure_access_token = AsyncMock()  # pylint: disable=protected-access
+    websession.request.return_value = MockResponse()
+    force_app_state(install_app_ssh, AppState.STOPPED)
+    await coresys.discovery.send(install_app_ssh, "test", {})
+    await coresys.block_till_done()
+    websession.request.assert_called_once()
+
+    # Started now, the app sends the unchanged message
+    force_app_state(install_app_ssh, AppState.STARTED)
+    websession.request.reset_mock()
+    await coresys.discovery.send(install_app_ssh, "test", {})
+    await coresys.block_till_done()
+    websession.request.assert_called_once()
+
+
 async def test_app_restarted_during_discovery_save_pushes_next_send(
     coresys: CoreSys,
     install_app_ssh: App,
@@ -366,31 +424,102 @@ async def test_app_restarted_during_discovery_save_pushes_next_send(
     websession.request.assert_called_once()
 
 
-async def test_app_discovery_send_in_startup_pushes_next_send(
+@pytest.mark.parametrize(
+    ("core_state", "startup_pushes"),
+    [
+        pytest.param(None, 0, id="core-down"),
+        pytest.param(APIState("RUNNING", False), 2, id="core-running"),
+    ],
+)
+async def test_app_discovery_sent_in_startup_pushed_when_startup_ends(
     coresys: CoreSys,
     install_app_ssh: App,
+    install_app_example: App,
     websession: MagicMock,
+    core_state: APIState | None,
+    startup_pushes: int,
 ) -> None:
-    """Test the next send is pushed if the app sent before it was started.
+    """Test all messages of an app are pushed once it leaves startup.
 
-    An app with a healthcheck can send before it is ready for Home Assistant.
+    A push during startup was dropped or came before the app was ready.
     """
     coresys.homeassistant.api._ensure_access_token = AsyncMock()  # pylint: disable=protected-access
     websession.request.return_value = MockResponse()
     force_app_state(install_app_ssh, AppState.STARTED)
-    await coresys.discovery.send(install_app_ssh, "test", {})
+    force_app_state(install_app_example, AppState.STARTED)
+    known = await coresys.discovery.send(install_app_ssh, "known", {})
+    await coresys.discovery.send(install_app_example, "other", {})
     await coresys.block_till_done()
 
-    # The app restarts and sends before its healthcheck passed
+    # The app restarts and sends a known and a new message during startup
+    coresys.homeassistant.api.get_api_state.return_value = core_state
+    websession.request.reset_mock()
     force_app_state(install_app_ssh, AppState.STOPPED)
     force_app_state(install_app_ssh, AppState.STARTUP)
+    await coresys.discovery.send(install_app_ssh, "known", {})
+    new = await coresys.discovery.send(install_app_ssh, "new", {})
+    await coresys.block_till_done()
+
+    # Home Assistant got both pushes, or none while it was down
+    assert websession.request.call_count == startup_pushes
+
+    # Startup ends while Home Assistant is running
+    coresys.homeassistant.api.get_api_state.return_value = APIState("RUNNING", False)
     websession.request.reset_mock()
+    force_app_state(install_app_ssh, AppState.STARTED)
+    await coresys.block_till_done()
+
+    # Both messages of the app are pushed, the message of the other app is not
+    assert websession.request.call_count == 2
+    assert {str(push.args[1]) for push in websession.request.call_args_list} == {
+        f"http://172.30.32.1/api/hassio_push/discovery/{known.uuid}",
+        f"http://172.30.32.1/api/hassio_push/discovery/{new.uuid}",
+    }
+
+    # Home Assistant got both after startup ended, so these sends are not pushed
+    websession.request.reset_mock()
+    await coresys.discovery.send(install_app_ssh, "known", {})
+    await coresys.discovery.send(install_app_ssh, "new", {})
+    await coresys.block_till_done()
+    websession.request.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "container_state",
+    [
+        pytest.param(ContainerState.HEALTHY, id="healthcheck-passes"),
+        pytest.param(ContainerState.UNHEALTHY, id="healthcheck-fails"),
+    ],
+)
+async def test_app_healthcheck_during_discovery_push_pushes_next_send(
+    coresys: CoreSys,
+    install_app_ssh: App,
+    websession: MagicMock,
+    container_state: ContainerState,
+) -> None:
+    """Test the next send is pushed if the healthcheck ends during a push from startup.
+
+    The push from startup reached Home Assistant before the app was ready.
+    The push at the end of startup fails, so the next send is pushed.
+    """
+    coresys.homeassistant.api._ensure_access_token = AsyncMock()  # pylint: disable=protected-access
+    force_app_state(install_app_ssh, AppState.STARTUP)
+    responses = iter([MockResponse(), MockResponse(status=503)])
+
+    def healthcheck_ends_during_push(*_args: Any, **_kwargs: Any) -> MockResponse:
+        install_app_ssh._update_state(container_state=container_state)  # pylint: disable=protected-access
+        return next(responses)
+
+    websession.request.side_effect = healthcheck_ends_during_push
     await coresys.discovery.send(install_app_ssh, "test", {})
     await coresys.block_till_done()
-    websession.request.assert_called_once()
 
-    # Started now, the app sends the unchanged message
-    force_app_state(install_app_ssh, AppState.STARTED)
+    # One push from startup, and one more when startup ends, whatever the result
+    assert websession.request.call_count == 2
+
+    # Home Assistant has no valid push for this start, so the next send is pushed
+    websession.request.side_effect = None
+    websession.request.return_value = MockResponse()
     websession.request.reset_mock()
     await coresys.discovery.send(install_app_ssh, "test", {})
     await coresys.block_till_done()
@@ -453,34 +582,38 @@ async def test_app_watchdog(coresys: CoreSys, install_app_ssh: App) -> None:
     done_task = asyncio.get_running_loop().create_future()
     done_task.set_result(None)
     with (
-        patch.object(App, "restart", AsyncMock(return_value=done_task)) as restart,
         patch.object(App, "start", AsyncMock(return_value=done_task)) as start,
+        patch.object(DockerApp, "stop") as stop,
         patch.object(DockerApp, "current_state") as current_state,
+        patch("supervisor.apps.app.asyncio.sleep") as sleep,
     ):
-        # Restart if it becomes unhealthy
-        current_state.return_value = ContainerState.UNHEALTHY
+        # Restart if it becomes unhealthy, without marking it stopped by the user
+        current_state.side_effect = [ContainerState.UNHEALTHY, ContainerState.RUNNING]
         await _fire_test_event(
             coresys, f"app_{TEST_ADDON_SLUG}", ContainerState.UNHEALTHY
         )
-        restart.assert_called_once()
-        start.assert_not_called()
+        stop.assert_called_once_with()
+        start.assert_called_once()
+        sleep.assert_not_awaited()
+        assert install_app_ssh._manual_stop is False  # pylint: disable=protected-access
 
-        restart.reset_mock()
+        stop.reset_mock()
+        start.reset_mock()
 
         # Rebuild if it failed
-        current_state.return_value = ContainerState.FAILED
-        with patch.object(DockerApp, "stop") as stop:
-            await _fire_test_event(
-                coresys,
-                f"app_{TEST_ADDON_SLUG}",
-                ContainerState.FAILED,
-                exit_code=1,
-            )
-            stop.assert_called_once_with(remove_container=True)
-            restart.assert_not_called()
-            start.assert_called_once()
+        current_state.side_effect = [ContainerState.FAILED, ContainerState.RUNNING]
+        await _fire_test_event(
+            coresys,
+            f"app_{TEST_ADDON_SLUG}",
+            ContainerState.FAILED,
+            exit_code=1,
+        )
+        stop.assert_called_once_with()
+        start.assert_called_once()
+        sleep.assert_not_awaited()
 
         start.reset_mock()
+        current_state.side_effect = None
 
         # Do not process event if container state has changed since fired
         current_state.return_value = ContainerState.HEALTHY
@@ -490,7 +623,6 @@ async def test_app_watchdog(coresys: CoreSys, install_app_ssh: App) -> None:
             ContainerState.FAILED,
             exit_code=1,
         )
-        restart.assert_not_called()
         start.assert_not_called()
 
         # Do not restart while the healthcheck is still starting
@@ -498,7 +630,6 @@ async def test_app_watchdog(coresys: CoreSys, install_app_ssh: App) -> None:
         await _fire_test_event(
             coresys, f"app_{TEST_ADDON_SLUG}", ContainerState.STARTING
         )
-        restart.assert_not_called()
         start.assert_not_called()
 
         # Other apps ignored
@@ -506,7 +637,6 @@ async def test_app_watchdog(coresys: CoreSys, install_app_ssh: App) -> None:
         await _fire_test_event(
             coresys, "app_local_non_installed", ContainerState.UNHEALTHY
         )
-        restart.assert_not_called()
         start.assert_not_called()
 
 
@@ -528,6 +658,7 @@ async def test_watchdog_port_conflict_does_not_retry(
         ) as start,
         patch.object(DockerApp, "current_state", return_value=ContainerState.FAILED),
         patch.object(DockerApp, "stop"),
+        patch("supervisor.apps.app.asyncio.sleep") as sleep,
         patch("supervisor.apps.app.async_capture_exception") as capture_exception,
     ):
         caplog.clear()
@@ -539,6 +670,7 @@ async def test_watchdog_port_conflict_does_not_retry(
         )
 
         start.assert_called_once()
+        sleep.assert_not_awaited()
         capture_exception.assert_not_called()
         assert f"Watchdog cannot restart app {install_app_ssh.name}" in caplog.text
 
@@ -561,9 +693,18 @@ async def test_watchdog_retries_socket_error(
             "start",
             side_effect=[AppSocketListenError(app=TEST_ADDON_SLUG), done_task],
         ) as start,
-        patch.object(DockerApp, "current_state", return_value=ContainerState.FAILED),
+        patch.object(
+            DockerApp,
+            "current_state",
+            side_effect=[
+                ContainerState.FAILED,
+                ContainerState.UNKNOWN,
+                ContainerState.UNKNOWN,
+                ContainerState.RUNNING,
+            ],
+        ),
         patch.object(DockerApp, "stop"),
-        patch("supervisor.apps.app.WATCHDOG_RETRY_SECONDS", 0),
+        patch("supervisor.apps.app.asyncio.sleep") as sleep,
         patch("supervisor.apps.app.async_capture_exception"),
     ):
         await _fire_test_event(
@@ -574,6 +715,574 @@ async def test_watchdog_retries_socket_error(
         )
 
     assert start.await_count == 2
+    assert sleep.await_args_list == [call(WATCHDOG_RETRY_SECONDS)]
+
+
+@pytest.mark.parametrize(
+    (
+        "start_errors",
+        "active_jobs",
+        "container_states",
+        "expected_sleeps",
+        "expected_starts",
+        "expected_captures",
+    ),
+    [
+        pytest.param(
+            [],
+            [MagicMock(), None],
+            [ContainerState.FAILED, ContainerState.FAILED, ContainerState.RUNNING],
+            [call(WATCHDOG_RETRY_SECONDS)],
+            1,
+            0,
+            id="before_first_attempt",
+        ),
+        pytest.param(
+            [AppsError("fail")],
+            [None, MagicMock(), None],
+            [
+                ContainerState.FAILED,
+                ContainerState.UNKNOWN,
+                ContainerState.UNKNOWN,
+                ContainerState.UNKNOWN,
+                ContainerState.RUNNING,
+            ],
+            [call(WATCHDOG_RETRY_SECONDS), call(WATCHDOG_RETRY_SECONDS)],
+            2,
+            1,
+            id="after_failed_attempt",
+        ),
+    ],
+)
+async def test_watchdog_waits_for_app_job(
+    coresys: CoreSys,
+    install_app_ssh: App,
+    start_errors: list[Exception],
+    active_jobs: list[MagicMock | None],
+    container_states: list[ContainerState],
+    expected_sleeps: list[Any],
+    expected_starts: int,
+    expected_captures: int,
+) -> None:
+    """Test the watchdog makes no attempt while another app job is running."""
+    with patch.object(DockerApp, "attach"):
+        await install_app_ssh.load()
+
+    install_app_ssh.watchdog = True
+    install_app_ssh._manual_stop = False  # pylint: disable=protected-access
+
+    done_task = asyncio.get_running_loop().create_future()
+    done_task.set_result(None)
+    with (
+        patch.object(App, "start", side_effect=[*start_errors, done_task]) as start,
+        patch.object(
+            App,
+            "active_job",
+            new=PropertyMock(side_effect=active_jobs),
+        ) as active_job,
+        patch.object(
+            DockerApp,
+            "current_state",
+            side_effect=container_states,
+        ),
+        patch.object(DockerApp, "stop"),
+        patch("supervisor.apps.app.asyncio.sleep") as sleep,
+        patch("supervisor.apps.app.async_capture_exception") as capture_exception,
+    ):
+        await _fire_test_event(
+            coresys,
+            f"app_{TEST_ADDON_SLUG}",
+            ContainerState.FAILED,
+            exit_code=1,
+        )
+
+    assert active_job.call_count == len(active_jobs)
+    assert start.await_count == expected_starts
+    assert sleep.await_args_list == expected_sleeps
+    assert capture_exception.await_count == expected_captures
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_starts", "expected_sleeps", "message"),
+    [
+        pytest.param(
+            AppConfigurationDeviceMissingError,
+            WATCHDOG_MAX_ATTEMPTS,
+            _ALL_BACKOFF_SLEEPS,
+            f"device still missing after {WATCHDOG_MAX_ATTEMPTS} attempts",
+            id="device_missing",
+        ),
+        pytest.param(
+            AppConfigurationInvalidError,
+            1,
+            [],
+            "until its options are fixed",
+            id="invalid_options",
+        ),
+    ],
+)
+async def test_watchdog_configuration_error(
+    coresys: CoreSys,
+    install_app_ssh: App,
+    caplog: pytest.LogCaptureFixture,
+    error: type[AppConfigurationInvalidError],
+    expected_starts: int,
+    expected_sleeps: list[Any],
+    message: str,
+) -> None:
+    """Test the watchdog only retries invalid options for a missing device."""
+    with patch.object(DockerApp, "attach"):
+        await install_app_ssh.load()
+
+    install_app_ssh.watchdog = True
+    install_app_ssh._manual_stop = False  # pylint: disable=protected-access
+
+    with (
+        patch.object(
+            App,
+            "start",
+            side_effect=error(app=TEST_ADDON_SLUG, validation_error="invalid"),
+        ) as start,
+        patch.object(DockerApp, "current_state", return_value=ContainerState.FAILED),
+        patch.object(DockerApp, "stop"),
+        patch("supervisor.apps.app.asyncio.sleep") as sleep,
+        patch("supervisor.apps.app.async_capture_exception") as capture_exception,
+    ):
+        caplog.clear()
+        await _fire_test_event(
+            coresys,
+            f"app_{TEST_ADDON_SLUG}",
+            ContainerState.FAILED,
+            exit_code=1,
+        )
+
+    assert start.call_count == expected_starts
+    assert sleep.await_args_list == expected_sleeps
+    # Neither an explicit capture nor a critical log, both reach Sentry
+    capture_exception.assert_not_called()
+    assert not [r for r in caplog.records if r.levelno >= logging.CRITICAL]
+    assert message in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("value", "error"),
+    [
+        pytest.param(
+            "/dev/missing", AppConfigurationDeviceMissingError, id="device_missing"
+        ),
+        pytest.param(1, AppConfigurationInvalidError, id="invalid_options"),
+    ],
+)
+async def test_write_options_error(
+    coresys: CoreSys,
+    install_app_ssh: App,
+    value: str | int,
+    error: type[AppConfigurationInvalidError],
+) -> None:
+    """Test write options tells a missing device apart from other invalid options."""
+    schema = AppOptions(
+        coresys, {"device": "device"}, install_app_ssh.name, TEST_ADDON_SLUG
+    )
+    with (
+        patch.object(App, "schema", new=PropertyMock(return_value=schema)),
+        patch.object(App, "options", new=PropertyMock(return_value={"device": value})),
+        pytest.raises(AppConfigurationInvalidError) as exc_info,
+    ):
+        await install_app_ssh.write_options()
+
+    assert type(exc_info.value) is error
+
+
+def _no_user_action(app: App) -> None:
+    """Leave the app alone."""
+
+
+def _stop_app(app: App) -> None:
+    """Mark the app as stopped by the user."""
+    app._manual_stop = True  # pylint: disable=protected-access
+
+
+def _disable_watchdog(app: App) -> None:
+    """Turn off the app's watchdog."""
+    app.watchdog = False
+
+
+def _uninstall_app(app: App) -> None:
+    """Remove the app as uninstall does."""
+    app.sys_apps.local.pop(app.slug)
+
+
+@pytest.mark.parametrize(
+    (
+        "container_states",
+        "user_action_during_start",
+        "user_action_during_sleep",
+        "expected_starts",
+        "expected_sleeps",
+        "gave_up",
+    ),
+    [
+        pytest.param(
+            [
+                ContainerState.FAILED,
+                *[ContainerState.UNKNOWN] * (WATCHDOG_MAX_ATTEMPTS * 2 - 1),
+            ],
+            _no_user_action,
+            _no_user_action,
+            WATCHDOG_MAX_ATTEMPTS,
+            _ALL_BACKOFF_SLEEPS,
+            True,
+            id="container_removed",
+        ),
+        pytest.param(
+            [
+                ContainerState.FAILED,
+                *[ContainerState.STOPPED] * (WATCHDOG_MAX_ATTEMPTS * 2 - 1),
+            ],
+            _no_user_action,
+            _no_user_action,
+            WATCHDOG_MAX_ATTEMPTS,
+            _ALL_BACKOFF_SLEEPS,
+            True,
+            id="container_created_not_started",
+        ),
+        pytest.param(
+            [ContainerState.FAILED, *[ContainerState.UNKNOWN] * 3],
+            _stop_app,
+            _no_user_action,
+            2,
+            [call(WATCHDOG_RETRY_SECONDS)],
+            False,
+            id="manual_stop",
+        ),
+        pytest.param(
+            [ContainerState.FAILED, *[ContainerState.UNKNOWN] * 3],
+            _disable_watchdog,
+            _no_user_action,
+            2,
+            [call(WATCHDOG_RETRY_SECONDS)],
+            False,
+            id="watchdog_disabled",
+        ),
+        pytest.param(
+            [ContainerState.FAILED, *[ContainerState.UNKNOWN] * 3],
+            _uninstall_app,
+            _no_user_action,
+            2,
+            [call(WATCHDOG_RETRY_SECONDS)],
+            False,
+            id="uninstall",
+        ),
+        pytest.param(
+            [ContainerState.FAILED, ContainerState.RUNNING],
+            _no_user_action,
+            _no_user_action,
+            1,
+            [],
+            False,
+            id="started_during_attempt",
+        ),
+        pytest.param(
+            [ContainerState.FAILED, ContainerState.UNKNOWN, ContainerState.UNKNOWN],
+            _no_user_action,
+            _stop_app,
+            1,
+            [call(WATCHDOG_RETRY_SECONDS)],
+            False,
+            id="manual_stop_during_backoff",
+        ),
+        pytest.param(
+            [ContainerState.FAILED, ContainerState.UNKNOWN, ContainerState.UNKNOWN],
+            _no_user_action,
+            _disable_watchdog,
+            1,
+            [call(WATCHDOG_RETRY_SECONDS)],
+            False,
+            id="watchdog_disabled_during_backoff",
+        ),
+        pytest.param(
+            [ContainerState.FAILED, ContainerState.UNKNOWN, ContainerState.UNKNOWN],
+            _no_user_action,
+            _uninstall_app,
+            1,
+            [call(WATCHDOG_RETRY_SECONDS)],
+            False,
+            id="uninstall_during_backoff",
+        ),
+        pytest.param(
+            [ContainerState.FAILED, ContainerState.UNKNOWN, ContainerState.RUNNING],
+            _no_user_action,
+            _no_user_action,
+            1,
+            [call(WATCHDOG_RETRY_SECONDS)],
+            False,
+            id="started_during_backoff",
+        ),
+    ],
+)
+async def test_watchdog_retries_after_failed_container_removed(
+    coresys: CoreSys,
+    install_app_ssh: App,
+    caplog: pytest.LogCaptureFixture,
+    container_states: list[ContainerState],
+    user_action_during_start: Callable[[App], None],
+    user_action_during_sleep: Callable[[App], None],
+    expected_starts: int,
+    expected_sleeps: list[Any],
+    gave_up: bool,
+) -> None:
+    """Watchdog keeps retrying a failed app after removing its container."""
+    with patch.object(DockerApp, "attach"):
+        await install_app_ssh.load()
+
+    install_app_ssh.watchdog = True
+    install_app_ssh._manual_stop = False  # pylint: disable=protected-access
+
+    actions_during_start = iter(
+        [
+            _no_user_action,
+            user_action_during_start,
+            *[_no_user_action] * WATCHDOG_MAX_ATTEMPTS,
+        ]
+    )
+    actions_during_sleep = iter(
+        [user_action_during_sleep, *[_no_user_action] * WATCHDOG_MAX_ATTEMPTS]
+    )
+
+    def fail_start() -> None:
+        next(actions_during_start)(install_app_ssh)
+        raise AppsError("fail")
+
+    async def fake_sleep(_delay: float) -> None:
+        next(actions_during_sleep)(install_app_ssh)
+
+    with (
+        patch.object(App, "start", side_effect=fail_start) as start,
+        patch.object(DockerApp, "current_state", side_effect=container_states),
+        patch.object(DockerApp, "stop"),
+        patch("supervisor.apps.app.asyncio.sleep", side_effect=fake_sleep) as sleep,
+        patch("supervisor.apps.app.async_capture_exception"),
+    ):
+        caplog.clear()
+        await _fire_test_event(
+            coresys,
+            f"app_{TEST_ADDON_SLUG}",
+            ContainerState.FAILED,
+            exit_code=1,
+        )
+
+        assert start.call_count == expected_starts
+        assert sleep.await_args_list == expected_sleeps
+        assert (
+            f"failed all {WATCHDOG_MAX_ATTEMPTS} attempts" in caplog.text
+        ) is gave_up
+
+
+async def test_watchdog_retries_unhealthy(
+    coresys: CoreSys, install_app_ssh: App, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test the watchdog retries an unhealthy app in a single restart loop."""
+    with patch.object(DockerApp, "attach"):
+        await install_app_ssh.load()
+
+    install_app_ssh.watchdog = True
+    install_app_ssh._manual_stop = False  # pylint: disable=protected-access
+
+    # Stopping the running container fires its own event like docker would
+    async def mock_stop(*args, **kwargs) -> None:
+        await _fire_test_event(
+            coresys, f"app_{TEST_ADDON_SLUG}", ContainerState.STOPPED
+        )
+
+    with (
+        patch.object(App, "start", side_effect=AppsError("fail")) as start,
+        patch.object(DockerApp, "current_state", return_value=ContainerState.UNHEALTHY),
+        patch.object(DockerApp, "stop", new=mock_stop),
+        patch("supervisor.apps.app.asyncio.sleep") as sleep,
+        patch("supervisor.apps.app.async_capture_exception"),
+    ):
+        await _fire_test_event(
+            coresys, f"app_{TEST_ADDON_SLUG}", ContainerState.UNHEALTHY
+        )
+
+    assert start.call_count == WATCHDOG_MAX_ATTEMPTS
+    assert sleep.await_args_list == _ALL_BACKOFF_SLEEPS
+    assert install_app_ssh._manual_stop is False  # pylint: disable=protected-access
+    assert f"failed all {WATCHDOG_MAX_ATTEMPTS} attempts" in caplog.text
+
+
+@pytest.mark.parametrize(
+    (
+        "trigger_state",
+        "exit_code",
+        "container_states",
+        "expected_starts",
+        "expected_sleeps",
+        "gave_up",
+    ),
+    [
+        pytest.param(
+            ContainerState.FAILED,
+            1,
+            [
+                ContainerState.FAILED,
+                ContainerState.FAILED,
+                ContainerState.FAILED,
+                ContainerState.RUNNING,
+            ],
+            2,
+            [call(WATCHDOG_RETRY_SECONDS)],
+            False,
+            id="failed_recovers",
+        ),
+        pytest.param(
+            ContainerState.UNHEALTHY,
+            None,
+            [
+                ContainerState.UNHEALTHY,
+                ContainerState.UNHEALTHY,
+                ContainerState.UNHEALTHY,
+                ContainerState.HEALTHY,
+            ],
+            2,
+            [call(WATCHDOG_RETRY_SECONDS)],
+            False,
+            id="unhealthy_recovers",
+        ),
+        pytest.param(
+            ContainerState.FAILED,
+            1,
+            [ContainerState.FAILED] * (WATCHDOG_MAX_ATTEMPTS * 2),
+            WATCHDOG_MAX_ATTEMPTS,
+            _ALL_BACKOFF_SLEEPS,
+            True,
+            id="failed_exhausts",
+        ),
+        pytest.param(
+            ContainerState.UNHEALTHY,
+            None,
+            [ContainerState.UNHEALTHY] * (WATCHDOG_MAX_ATTEMPTS * 2),
+            WATCHDOG_MAX_ATTEMPTS,
+            _ALL_BACKOFF_SLEEPS,
+            True,
+            id="unhealthy_exhausts",
+        ),
+    ],
+)
+async def test_watchdog_restarts_again_if_not_running(
+    coresys: CoreSys,
+    install_app_ssh: App,
+    caplog: pytest.LogCaptureFixture,
+    trigger_state: ContainerState,
+    exit_code: int | None,
+    container_states: list[ContainerState],
+    expected_starts: int,
+    expected_sleeps: list[Any],
+    gave_up: bool,
+) -> None:
+    """Test the watchdog backs off and retries if the app is down after a start."""
+    with patch.object(DockerApp, "attach"):
+        await install_app_ssh.load()
+
+    install_app_ssh.watchdog = True
+    install_app_ssh._manual_stop = False  # pylint: disable=protected-access
+
+    done_task = asyncio.get_running_loop().create_future()
+    done_task.set_result(None)
+    with (
+        patch.object(App, "start", AsyncMock(return_value=done_task)) as start,
+        patch.object(DockerApp, "current_state", side_effect=container_states),
+        patch.object(DockerApp, "stop"),
+        patch("supervisor.apps.app.asyncio.sleep") as sleep,
+        patch("supervisor.apps.app.async_capture_exception") as capture_exception,
+    ):
+        caplog.clear()
+        await _fire_test_event(
+            coresys,
+            f"app_{TEST_ADDON_SLUG}",
+            trigger_state,
+            exit_code=exit_code,
+        )
+
+    assert start.await_count == expected_starts
+    assert sleep.await_args_list == expected_sleeps
+    assert (
+        f"still {trigger_state} after {WATCHDOG_MAX_ATTEMPTS} attempts" in caplog.text
+    ) is gave_up
+    # App startup/healthcheck failures are not Supervisor errors
+    capture_exception.assert_not_called()
+    assert not [r for r in caplog.records if r.levelno >= logging.CRITICAL]
+
+
+@pytest.mark.parametrize(
+    ("checks", "expected_starts", "expected_sleeps"),
+    [
+        pytest.param(
+            [
+                (ContainerState.FAILED, ()),
+                (ContainerState.RUNNING, (ContainerState.FAILED,)),
+                (ContainerState.FAILED, ()),
+                (ContainerState.FAILED, ()),
+                (ContainerState.RUNNING, ()),
+            ],
+            2,
+            [call(WATCHDOG_RETRY_SECONDS)],
+            id="crashed_during_check",
+        ),
+        pytest.param(
+            [
+                (ContainerState.FAILED, ()),
+                (ContainerState.RUNNING, (ContainerState.STOPPED,)),
+                (ContainerState.RUNNING, ()),
+            ],
+            1,
+            [],
+            id="stale_event_while_running",
+        ),
+    ],
+)
+async def test_watchdog_rechecks_state_on_racing_event(
+    coresys: CoreSys,
+    install_app_ssh: App,
+    checks: list[tuple[ContainerState, tuple[ContainerState, ...]]],
+    expected_starts: int,
+    expected_sleeps: list[Any],
+) -> None:
+    """Test the watchdog re-checks state when an event arrives during current_state."""
+    with patch.object(DockerApp, "attach"):
+        await install_app_ssh.load()
+
+    install_app_ssh.watchdog = True
+    install_app_ssh._manual_stop = False  # pylint: disable=protected-access
+
+    done_task = asyncio.get_running_loop().create_future()
+    done_task.set_result(None)
+    check_iter = iter(checks)
+
+    async def mock_current_state() -> ContainerState:
+        state, racing_events = next(check_iter)
+        for racing_state in racing_events:
+            await _fire_test_event(coresys, f"app_{TEST_ADDON_SLUG}", racing_state)
+        return state
+
+    with (
+        patch.object(App, "start", AsyncMock(return_value=done_task)) as start,
+        patch.object(
+            DockerApp, "current_state", side_effect=mock_current_state
+        ) as current_state,
+        patch.object(DockerApp, "stop"),
+        patch("supervisor.apps.app.asyncio.sleep") as sleep,
+    ):
+        await _fire_test_event(
+            coresys,
+            f"app_{TEST_ADDON_SLUG}",
+            ContainerState.FAILED,
+            exit_code=1,
+        )
+
+    assert current_state.await_count == len(checks)
+    assert start.await_count == expected_starts
+    assert sleep.await_args_list == expected_sleeps
 
 
 async def test_watchdog_on_stop(coresys: CoreSys, install_app_ssh: App) -> None:
@@ -583,17 +1292,17 @@ async def test_watchdog_on_stop(coresys: CoreSys, install_app_ssh: App) -> None:
 
     install_app_ssh.watchdog = True
 
-    # Watchdog does ``await (await self.restart())`` because App.restart
+    # Watchdog does ``await (await self.start())`` because App.start
     # returns an asyncio.Task; the mock must mirror that shape.
     done_task = asyncio.get_running_loop().create_future()
     done_task.set_result(None)
     with (
-        patch.object(App, "restart", AsyncMock(return_value=done_task)) as restart,
+        patch.object(App, "start", AsyncMock(return_value=done_task)) as start,
         patch.object(
             DockerApp,
             "current_state",
             return_value=ContainerState.STOPPED,
-        ),
+        ) as current_state,
         patch.object(DockerApp, "stop"),
     ):
         # Do not restart when app stopped by user
@@ -604,16 +1313,249 @@ async def test_watchdog_on_stop(coresys: CoreSys, install_app_ssh: App) -> None:
         await _fire_test_event(
             coresys, f"app_{TEST_ADDON_SLUG}", ContainerState.STOPPED
         )
-        restart.assert_not_called()
+        start.assert_not_called()
 
         # Do restart app if it stops and user didn't do it
         await _fire_test_event(
             coresys, f"app_{TEST_ADDON_SLUG}", ContainerState.RUNNING
         )
+        current_state.side_effect = [ContainerState.STOPPED, ContainerState.RUNNING]
         await _fire_test_event(
             coresys, f"app_{TEST_ADDON_SLUG}", ContainerState.STOPPED
         )
-        restart.assert_called_once()
+        start.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "stop",
+    [
+        pytest.param(App.stop, id="app"),
+        pytest.param(lambda app: app.instance.stop(), id="container"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("event_state", "expected_state"),
+    [
+        pytest.param(ContainerState.STOPPED, AppState.STOPPED, id="stopped"),
+        pytest.param(ContainerState.FAILED, AppState.ERROR, id="failed"),
+    ],
+)
+async def test_stop_stopping_until_container_stops(
+    coresys: CoreSys,
+    install_app_ssh: App,
+    stop: Callable[[App], Awaitable[None]],
+    event_state: ContainerState,
+    expected_state: AppState,
+) -> None:
+    """Test app is stopping during the stop request until docker reports it stopped."""
+    with patch.object(DockerApp, "attach"):
+        await install_app_ssh.load()
+    force_app_state(install_app_ssh, AppState.STARTED)
+    state_during_stop: list[AppState] = []
+
+    async def mock_stop(*args: Any, **kwargs: Any) -> None:
+        state_during_stop.append(install_app_ssh.state)
+        # Health checks while shutting down do not end stopping
+        await _fire_test_event(
+            coresys, f"app_{TEST_ADDON_SLUG}", ContainerState.UNHEALTHY
+        )
+        state_during_stop.append(install_app_ssh.state)
+
+    with (
+        patch.object(DockerInterface, "stop", side_effect=mock_stop),
+        patch.object(App, "watchdog_container"),
+    ):
+        await stop(install_app_ssh)
+        assert state_during_stop == [AppState.STOPPING, AppState.STOPPING]
+
+        # Docker can answer the stop request before its die event arrives
+        assert install_app_ssh.state == AppState.STOPPING
+        await _fire_test_event(coresys, f"app_{TEST_ADDON_SLUG}", event_state)
+        assert install_app_ssh.state == expected_state
+
+        # Next start is not mistaken for stopping
+        await _fire_test_event(
+            coresys, f"app_{TEST_ADDON_SLUG}", ContainerState.RUNNING
+        )
+        assert install_app_ssh.state == AppState.STARTED
+
+
+async def test_stop_container_stopped_during_stop_request(
+    coresys: CoreSys, install_app_ssh: App
+) -> None:
+    """Test docker reporting the container stopped ends stopping right away."""
+    with patch.object(DockerApp, "attach"):
+        await install_app_ssh.load()
+    force_app_state(install_app_ssh, AppState.STARTED)
+    state_during_stop: list[AppState] = []
+
+    async def mock_stop(*args: Any, **kwargs: Any) -> None:
+        await _fire_test_event(
+            coresys, f"app_{TEST_ADDON_SLUG}", ContainerState.STOPPED
+        )
+        state_during_stop.append(install_app_ssh.state)
+
+    with (
+        patch.object(DockerInterface, "stop", side_effect=mock_stop),
+        patch.object(App, "watchdog_container"),
+    ):
+        await install_app_ssh.stop()
+
+    assert state_during_stop == [AppState.STOPPED]
+    assert install_app_ssh.state == AppState.STOPPED
+
+
+async def test_stop_not_stopping_when_not_running(install_app_ssh: App) -> None:
+    """Test stopping an app which is not running does not enter stopping."""
+    force_app_state(install_app_ssh, AppState.STOPPED)
+    state_during_stop: list[AppState] = []
+
+    async def mock_stop(*args: Any, **kwargs: Any) -> None:
+        state_during_stop.append(install_app_ssh.state)
+
+    with patch.object(DockerInterface, "stop", side_effect=mock_stop):
+        await install_app_ssh.stop()
+
+    assert state_during_stop == [AppState.STOPPED]
+    assert install_app_ssh.state == AppState.STOPPED
+
+
+@pytest.mark.parametrize(
+    ("stop", "error"),
+    [
+        pytest.param(App.stop, AppUnknownError, id="app"),
+        pytest.param(lambda app: app.instance.stop(), DockerError, id="container"),
+    ],
+)
+@pytest.mark.parametrize(
+    "running_state",
+    [
+        pytest.param(AppState.STARTED, id="started"),
+        pytest.param(AppState.STARTUP, id="startup"),
+    ],
+)
+async def test_stop_failed_error(
+    install_app_ssh: App,
+    stop: Callable[[App], Awaitable[None]],
+    error: type[Exception],
+    running_state: AppState,
+) -> None:
+    """Test a failed stop request leaves stopping for error."""
+    force_app_state(install_app_ssh, running_state)
+    state_during_stop: list[AppState] = []
+
+    async def mock_stop(*args: Any, **kwargs: Any) -> None:
+        state_during_stop.append(install_app_ssh.state)
+        raise DockerError
+
+    with (
+        patch.object(DockerInterface, "stop", side_effect=mock_stop),
+        pytest.raises(error),
+    ):
+        await stop(install_app_ssh)
+
+    assert state_during_stop == [AppState.STOPPING]
+    assert install_app_ssh.state == AppState.ERROR
+
+
+@pytest.mark.parametrize(
+    "running_state",
+    [
+        pytest.param(AppState.STARTED, id="started"),
+        pytest.param(AppState.STARTUP, id="startup"),
+    ],
+)
+async def test_stopping_raw_state(
+    coresys: CoreSys, install_app_ssh: App, running_state: AppState
+) -> None:
+    """Test raw state follows the container while the app is stopping."""
+    with patch.object(DockerApp, "attach"):
+        await install_app_ssh.load()
+    force_app_state(install_app_ssh, running_state)
+    states_during_stop: list[tuple[AppState, AppState]] = []
+
+    async def mock_stop(*args: Any, **kwargs: Any) -> None:
+        states_during_stop.append((install_app_ssh.state, install_app_ssh.raw_state))
+        await _fire_test_event(
+            coresys, f"app_{TEST_ADDON_SLUG}", ContainerState.HEALTHY
+        )
+        states_during_stop.append((install_app_ssh.state, install_app_ssh.raw_state))
+
+    with (
+        patch.object(DockerInterface, "stop", side_effect=mock_stop),
+        patch.object(App, "watchdog_container"),
+    ):
+        await install_app_ssh.stop()
+        await _fire_test_event(
+            coresys, f"app_{TEST_ADDON_SLUG}", ContainerState.STOPPED
+        )
+
+    assert states_during_stop == [
+        (AppState.STOPPING, running_state),
+        (AppState.STOPPING, AppState.STARTED),
+    ]
+    assert install_app_ssh.state == AppState.STOPPED
+    assert install_app_ssh.raw_state == AppState.STOPPED
+
+
+@pytest.mark.parametrize(
+    ("websocket_v2_enabled", "expected_sent"),
+    [
+        pytest.param(False, [[], [AppState.STARTED], [AppState.STOPPED]], id="v1"),
+        pytest.param(True, [[AppState.STOPPING], [], [AppState.STOPPED]], id="v2"),
+    ],
+)
+async def test_stopping_state_event_compatibility(
+    coresys: CoreSys,
+    install_app_ssh: App,
+    ha_ws_client: AsyncMock,
+    websocket_v2_enabled: bool,
+    expected_sent: list[list[AppState]],
+) -> None:
+    """Test Home Assistant only gets the stopping state with WS v2 enabled."""
+    install_app_ssh.sys_config.set_feature_flag(
+        FeatureFlag.SUPERVISOR_WEBSOCKET_V2_API, websocket_v2_enabled
+    )
+    with patch.object(DockerApp, "attach"):
+        await install_app_ssh.load()
+    force_app_state(install_app_ssh, AppState.STARTUP)
+    sent: list[list[AppState]] = []
+    last_state = AppState.STARTUP
+
+    async def collect_sent() -> None:
+        nonlocal last_state
+        await asyncio.sleep(0)
+        # V2 events also carry operation changes, only state changes matter here
+        states: list[AppState] = []
+        for call_ in ha_ws_client.async_send_command.call_args_list:
+            data = call_.args[0].get("data", {})
+            if data.get("event") in ("addon", "app") and data["state"] != last_state:
+                last_state = data["state"]
+                states.append(last_state)
+        sent.append(states)
+        ha_ws_client.async_send_command.reset_mock()
+
+    async def mock_stop(*args: Any, **kwargs: Any) -> None:
+        await collect_sent()
+        # Health check passing while stopping still completes startup for v1
+        await _fire_test_event(
+            coresys, f"app_{TEST_ADDON_SLUG}", ContainerState.HEALTHY
+        )
+        await collect_sent()
+
+    await asyncio.sleep(0)
+    ha_ws_client.async_send_command.reset_mock()
+    with (
+        patch.object(DockerInterface, "stop", side_effect=mock_stop),
+        patch.object(App, "watchdog_container"),
+    ):
+        await install_app_ssh.stop()
+        await _fire_test_event(
+            coresys, f"app_{TEST_ADDON_SLUG}", ContainerState.STOPPED
+        )
+        await collect_sent()
+
+    assert sent == expected_sent
 
 
 @pytest.mark.usefixtures("mock_amd64_arch_supported", "test_repository")
@@ -656,19 +1598,20 @@ async def test_watchdog_during_attach(
     store = coresys.apps.store[TEST_ADDON_SLUG]
     await coresys.apps.data.install(store)
 
-    # Watchdog does ``await (await self.restart())`` because App.restart
+    # Watchdog does ``await (await self.start())`` because App.start
     # returns an asyncio.Task; the mock must mirror that shape.
     done_task = asyncio.get_running_loop().create_future()
     done_task.set_result(None)
     with (
-        patch.object(App, "restart", AsyncMock(return_value=done_task)) as restart,
+        patch.object(App, "start", AsyncMock(return_value=done_task)) as start,
         patch.object(HwHelper, "last_boot", return_value=utcnow()),
         patch.object(DockerApp, "attach"),
+        patch.object(DockerApp, "stop"),
         patch.object(
             DockerApp,
             "current_state",
             return_value=ContainerState.STOPPED,
-        ),
+        ) as current_state,
     ):
         coresys.config.last_boot = (
             await coresys.hardware.helper.last_boot() + boot_timedelta
@@ -678,11 +1621,12 @@ async def test_watchdog_during_attach(
         app.watchdog = True
 
         await app.load()
+        current_state.side_effect = [ContainerState.STOPPED, ContainerState.RUNNING]
         await _fire_test_event(
             coresys, f"app_{TEST_ADDON_SLUG}", ContainerState.STOPPED
         )
 
-        assert restart.call_count == restart_count
+        assert start.call_count == restart_count
 
 
 @pytest.mark.usefixtures("install_app_ssh")
@@ -1552,6 +2496,24 @@ async def test_local_example_install(coresys: CoreSys, tmp_supervisor_data: Path
         install.assert_called_once()
 
     assert data_dir.is_dir()
+
+
+@pytest.mark.parametrize(
+    "slug",
+    [pytest.param("ssh", id="lowercase"), pytest.param("SSH", id="uppercase")],
+)
+@pytest.mark.usefixtures("test_repository", "mock_amd64_arch_supported")
+async def test_local_build_image_valid(coresys: CoreSys, slug: str):
+    """Test locally built app image name is valid regardless of slug case."""
+    store = coresys.apps.store[TEST_ADDON_SLUG]
+    store.data[ATTR_SLUG] = slug
+    assert store.need_build
+    await coresys.apps.data.install(store)
+
+    # save_data is mocked in tests.
+    # The real one validates with this schema and discards the install data if the image is invalid.
+    user_data = SCHEMA_APP_USER(coresys.apps.data.user[TEST_ADDON_SLUG])
+    assert user_data[ATTR_IMAGE] == "local/amd64-addon-ssh"
 
 
 @pytest.mark.usefixtures("test_repository", "tmp_supervisor_data")
@@ -2443,3 +3405,203 @@ async def test_path_location_detached_raises(coresys: CoreSys, install_app_ssh: 
     assert install_app_ssh.with_changelog is False
     assert install_app_ssh.with_documentation is False
     assert await install_app_ssh.long_description() is None
+
+
+def _app_statuses(ha_ws_client: AsyncMock) -> list[dict[str, Any]]:
+    """Return the app status events sent to Home Assistant."""
+    return [
+        sent.args[0]["data"]
+        for sent in ha_ws_client.async_send_command.call_args_list
+        if sent.args[0].get("data", {}).get("event") == "app"
+    ]
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data", "path_extern")
+async def test_operation_reports_outermost_job(
+    coresys: CoreSys, install_app_ssh: App, ha_ws_client: AsyncMock
+) -> None:
+    """Test a restart is reported as restarting, not as stopping and starting."""
+    coresys.config.set_feature_flag(FeatureFlag.SUPERVISOR_WEBSOCKET_V2_API, True)
+    install_app_ssh.path_data.mkdir()
+    await install_app_ssh.load()
+    await coresys.block_till_done()
+    ha_ws_client.async_send_command.reset_mock()
+
+    start_task = await install_app_ssh.restart()
+    await _fire_test_event(coresys, f"app_{TEST_ADDON_SLUG}", ContainerState.RUNNING)
+    await start_task
+    await coresys.block_till_done()
+
+    operations = [status["operation"] for status in _app_statuses(ha_ws_client)]
+    assert {operation["name"] for operation in operations if operation} == {
+        AppOperation.RESTARTING
+    }
+    assert [
+        operation for operation in operations if operation and operation["done"]
+    ] == [
+        {
+            "name": AppOperation.RESTARTING,
+            "initiator": AppOperationInitiator.API,
+            "job_id": ANY,
+            "progress": 100,
+            "done": True,
+            "errors": [],
+        }
+    ]
+    assert operations[-1] is None
+    assert install_app_ssh.operation is None
+
+
+async def test_operation_failure_reports_errors(
+    coresys: CoreSys, install_app_ssh: App, ha_ws_client: AsyncMock
+) -> None:
+    """Test the event ending a failed operation carries its errors."""
+    coresys.config.set_feature_flag(FeatureFlag.SUPERVISOR_WEBSOCKET_V2_API, True)
+
+    with (
+        patch.object(DockerInterface, "stop", side_effect=DockerError),
+        pytest.raises(AppUnknownError),
+    ):
+        await install_app_ssh.stop()
+    await coresys.block_till_done()
+
+    operations = [status["operation"] for status in _app_statuses(ha_ws_client)]
+    assert operations[-2]["name"] == AppOperation.STOPPING
+    assert operations[-2]["done"] is True
+    assert [error["type"] for error in operations[-2]["errors"]] == ["AppUnknownError"]
+    assert operations[-1] is None
+
+
+@pytest.mark.parametrize(
+    ("root_job", "initiator"),
+    [
+        pytest.param("app_manager_boot", AppOperationInitiator.BOOT, id="boot"),
+        pytest.param(
+            "app_restart_after_problem", AppOperationInitiator.WATCHDOG, id="watchdog"
+        ),
+        pytest.param(
+            "backup_manager_partial_backup", AppOperationInitiator.BACKUP, id="backup"
+        ),
+        pytest.param(
+            "backup_manager_full_restore", AppOperationInitiator.RESTORE, id="restore"
+        ),
+        pytest.param("other_job", AppOperationInitiator.SUPERVISOR, id="other"),
+    ],
+)
+async def test_operation_initiator_from_root_job(
+    coresys: CoreSys,
+    install_app_ssh: App,
+    root_job: str,
+    initiator: AppOperationInitiator,
+) -> None:
+    """Test the initiator of an operation is found from its root job."""
+    operations: list[dict[str, Any] | None] = []
+
+    async def mock_stop(*args: Any, **kwargs: Any) -> None:
+        operations.append(install_app_ssh.operation)
+
+    with (
+        patch.object(DockerInterface, "stop", side_effect=mock_stop),
+        coresys.jobs.new_job(root_job).start(),
+    ):
+        await install_app_ssh.stop()
+
+    assert operations == [
+        {
+            "name": AppOperation.STOPPING,
+            "initiator": initiator,
+            "job_id": ANY,
+            "progress": None,
+            "done": False,
+            "errors": [],
+        }
+    ]
+
+
+async def test_operation_progress(
+    coresys: CoreSys, install_app_ssh: App, ha_ws_client: AsyncMock
+) -> None:
+    """Test progress is null until the operation's job reports some, then a number."""
+    coresys.config.set_feature_flag(FeatureFlag.SUPERVISOR_WEBSOCKET_V2_API, True)
+    update_job = coresys.jobs.new_job("app_manager_update", reference=TEST_ADDON_SLUG)
+
+    with patch.object(DockerInterface, "stop"), update_job.start():
+        await install_app_ssh.stop()
+        update_job.progress = 50
+        # A reset after progress was reported, like a retried image pull
+        update_job.progress = 0
+        update_job.progress = 50
+        await coresys.block_till_done()
+
+        assert install_app_ssh.operation == {
+            "name": AppOperation.UPDATING,
+            "initiator": AppOperationInitiator.API,
+            "job_id": update_job.uuid,
+            "progress": 50,
+            "done": False,
+            "errors": [],
+        }
+
+    await coresys.block_till_done()
+    progress = [
+        status["operation"]["progress"]
+        for status in _app_statuses(ha_ws_client)
+        if status["operation"]
+    ]
+    assert progress == [None, 50, 0, 50, 100]
+    assert install_app_ssh.operation is None
+
+
+async def test_rejected_operation_not_reported(
+    coresys: CoreSys, install_app_ssh: App
+) -> None:
+    """Test an operation rejected by the app's lock does not replace the current one."""
+    operations: list[dict[str, Any] | None] = []
+
+    async def mock_stop(*args: Any, **kwargs: Any) -> None:
+        with pytest.raises(AppsJobError):
+            await coresys.create_task(install_app_ssh.restart())
+        operations.append(install_app_ssh.operation)
+
+    with patch.object(DockerInterface, "stop", side_effect=mock_stop):
+        await install_app_ssh.stop()
+
+    assert [operation["name"] for operation in operations] == [AppOperation.STOPPING]
+
+
+async def test_status_published_on_settings_change(
+    coresys: CoreSys, install_app_ssh: App, ha_ws_client: AsyncMock
+) -> None:
+    """Test saving changed settings sends the app's status once."""
+    coresys.config.set_feature_flag(FeatureFlag.SUPERVISOR_WEBSOCKET_V2_API, True)
+    install_app_ssh.watchdog = False
+    await install_app_ssh.save_persist()
+    await coresys.block_till_done()
+    ha_ws_client.async_send_command.reset_mock()
+
+    install_app_ssh.watchdog = True
+    await install_app_ssh.save_persist()
+    await install_app_ssh.save_persist()
+    await coresys.block_till_done()
+
+    statuses = _app_statuses(ha_ws_client)
+    assert [status["watchdog"] for status in statuses] == [True]
+    assert statuses[0] == {"event": "app"} | install_app_ssh.status
+
+
+async def test_status_not_published_without_websocket_v2(
+    coresys: CoreSys, install_app_ssh: App, ha_ws_client: AsyncMock
+) -> None:
+    """Test the app's status is only sent to Home Assistant with WS v2 enabled."""
+    install_app_ssh.watchdog = True
+    await install_app_ssh.save_persist()
+    with patch.object(DockerInterface, "stop"):
+        await install_app_ssh.stop()
+    await coresys.block_till_done()
+
+    assert not [
+        sent
+        for sent in ha_ws_client.async_send_command.call_args_list
+        if sent.args[0].get("data", {}).get("event") in ("app", "addon")
+        and "operation" in sent.args[0]["data"]
+    ]
