@@ -73,7 +73,9 @@ class SocketRegistry(JobGroup):
 
         site = web.UnixSite(runner or self._runner, key)
         try:
-            await site.start()
+            # Connections inherit the listener's context, so start it outside
+            # this job to keep requests from running as its children
+            await self.sys_create_task(site.start())
             # Mounts decide who can reach it, keep the mode strict like Core's
             await self.sys_run_in_executor(os.chmod, key, 0o600)
         except OSError as err:
