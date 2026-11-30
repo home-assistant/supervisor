@@ -633,9 +633,9 @@ async def test_store_data_changes_during_update(coresys: CoreSys, install_app_ss
 
     async def simulate_update():
         async def mock_update(_, version, image, *args, **kwargs):
+            update_started.set()
             assert version == AwesomeVersion("1.1.1")
             assert image == "test_image"
-            update_started.set()
             await event.wait()
 
         with (
