@@ -37,6 +37,7 @@ from .const import CONTENT_TYPE_TEXT, WEBSOCKETS, AppVersion
 from .discovery import APIDiscovery
 from .dns import APICoreDNS
 from .docker import APIDocker
+from .events import APIEvents
 from .hardware import APIHardware
 from .homeassistant import APIHomeAssistant
 from .host import APIHost
@@ -147,6 +148,7 @@ class RestAPI(CoreSysAttributes):
             self._register_discovery(app)
             self._register_dns(app)
             self._register_docker(app)
+            self._register_events(app)
             self._register_hardware(app)
             self._register_homeassistant(app)
             self._register_host(app)
@@ -459,6 +461,16 @@ class RestAPI(CoreSysAttributes):
                 web.delete("/jobs/{uuid}", api_jobs.remove_job),
             ]
         )
+
+    def _register_events(self, app: web.Application) -> None:
+        """Register event stream functions."""
+        if app is not self.versions[AppVersion.V2]:
+            return
+
+        api_events = APIEvents()
+        api_events.coresys = self.coresys
+
+        app.add_routes([web.get("/events", api_events.events)])
 
     def _register_cli(self, app: web.Application) -> None:
         """Register HA cli functions."""
