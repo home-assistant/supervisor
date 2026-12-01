@@ -19,7 +19,7 @@ from supervisor.docker.const import (
 )
 from supervisor.docker.homeassistant import DockerHomeAssistant
 from supervisor.docker.manager import DockerAPI
-from supervisor.exceptions import HomeAssistantAPIError
+from supervisor.exceptions import DockerTimeoutError, HomeAssistantAPIError
 from supervisor.homeassistant.const import LANDINGPAGE
 
 from . import DEV_MOUNT
@@ -455,6 +455,39 @@ async def test_overtaken_inspect_keeps_core_api_binding(coresys: CoreSys):
         await first_inspect_started.wait()
         await instance.current_state()
         second_inspect_done.set()
+        await first_inspect
+
+    assert api.core_socket_path == coresys.config.path_run / "core" / "core.sock"
+
+
+async def test_failed_inspect_keeps_earlier_result(coresys: CoreSys):
+    """Test an inspect is not discarded for a later one which failed."""
+    coresys.homeassistant.version = AwesomeVersion("2026.4.0")
+    api = coresys.homeassistant.api
+    instance = coresys.homeassistant.core.instance
+    container = {
+        "Id": "abc123",
+        "Config": {
+            "Env": ["SUPERVISOR_CORE_API_SOCKET=/run/supervisor/core/core.sock"]
+        },
+        "State": {"Status": "running"},
+    }
+    first_inspect_started = asyncio.Event()
+    second_inspect_failed = asyncio.Event()
+
+    async def found_then_timeout() -> dict[str, Any]:
+        if first_inspect_started.is_set():
+            raise DockerTimeoutError
+        first_inspect_started.set()
+        await second_inspect_failed.wait()
+        return container
+
+    with patch.object(instance, "_inspect_container", side_effect=found_then_timeout):
+        first_inspect = asyncio.create_task(instance.current_state())
+        await first_inspect_started.wait()
+        with pytest.raises(DockerTimeoutError):
+            await instance.current_state()
+        second_inspect_failed.set()
         await first_inspect
 
     assert api.core_socket_path == coresys.config.path_run / "core" / "core.sock"

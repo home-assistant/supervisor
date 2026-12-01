@@ -127,7 +127,8 @@ class DockerInterface(JobGroup, ABC):
         )
         self.coresys: CoreSys = coresys
         self._meta: dict[str, Any] | None = None
-        self._container_generation: int = 0
+        self._container_observations: int = 0
+        self._container_seen_at: int = 0
 
     @property
     def timeout(self) -> int:
@@ -419,13 +420,14 @@ class DockerInterface(JobGroup, ABC):
 
     async def _get_container(self) -> dict[str, Any] | None:
         """Get docker container, returns None if not found."""
-        self._container_generation += 1
-        generation = self._container_generation
+        self._container_observations += 1
+        observation = self._container_observations
         metadata = await self._inspect_container()
         # Every inspect reports, so a missed attach or run is caught up on. A
-        # result is outdated once the container was inspected again, attached,
-        # run or removed in the meantime.
-        if generation == self._container_generation:
+        # result is outdated once an inspect started later, an attach, a run
+        # or a removal has reported.
+        if observation > self._container_seen_at:
+            self._container_seen_at = observation
             await self._container_seen(metadata)
         return metadata
 
@@ -579,7 +581,8 @@ class DockerInterface(JobGroup, ABC):
 
     async def _container_replaced(self, metadata: dict[str, Any] | None) -> None:
         """Report a container being attached, run or removed."""
-        self._container_generation += 1
+        self._container_observations += 1
+        self._container_seen_at = self._container_observations
         await self._container_seen(metadata)
 
     async def _container_seen(self, metadata: dict[str, Any] | None) -> None:
