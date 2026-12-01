@@ -34,6 +34,7 @@ from supervisor.plugins.validate import SCHEMA_MULTICAST_CONFIG
     ("config", "enabled"),
     [
         pytest.param({}, False, id="new_installation"),
+        pytest.param({"version": None}, False, id="version_unset"),
         pytest.param({"version": "2025.08.0"}, True, id="installed"),
         pytest.param(
             {"version": "2025.08.0", "enabled": False}, False, id="installed_disabled"

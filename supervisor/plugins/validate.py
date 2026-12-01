@@ -48,7 +48,7 @@ def _multicast_enabled_default(config: dict[str, Any]) -> dict[str, Any]:
     The plugin is deprecated and no longer installed on new installations:
     https://contributors.home-assistant.io/blog/2026/11/17/multicast-plugin-deprecation/
     """
-    config.setdefault(ATTR_ENABLED, ATTR_VERSION in config)
+    config.setdefault(ATTR_ENABLED, config.get(ATTR_VERSION) is not None)
     return config
 
 
