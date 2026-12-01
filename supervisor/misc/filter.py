@@ -25,7 +25,11 @@ FILTERED = "[Filtered]"
 # Matched as case-insensitive substrings of the key
 SENSITIVE_KEY_TERMS = (
     "auth",
+    "bearer",
+    "cookie",
     "credential",
+    "csrf",
+    "jwt",
     "key",
     "passwd",
     "password",
@@ -36,6 +40,19 @@ SENSITIVE_KEY_TERMS = (
     "ssid",
     "token",
     "username",
+    "xsrf",
+)
+# Matched case-insensitively against the whole key, with - read as _
+SENSITIVE_KEY_NAMES = frozenset(
+    {
+        "connect.sid",
+        "ip_address",
+        "phpsessid",
+        "remote_addr",
+        "symfony",
+        "x_forwarded_for",
+        "x_real_ip",
+    }
 )
 
 
@@ -69,14 +86,21 @@ def sanitize_url_credentials(text: str) -> str:
     return RE_URL_CREDENTIALS.sub("", text)
 
 
+def _is_sensitive_key(key: Any) -> bool:
+    """Return true if the values of the key must not be sent."""
+    if not isinstance(key, str):
+        return False
+    name = key.lower().replace("-", "_")
+    return name in SENSITIVE_KEY_NAMES or any(
+        term in name for term in SENSITIVE_KEY_TERMS
+    )
+
+
 def sanitize_sensitive_data(data: Any) -> Any:
     """Return data with the values of sensitive keys removed at any depth."""
     if isinstance(data, dict):
         return {
-            key: FILTERED
-            if isinstance(key, str)
-            and any(term in key.lower() for term in SENSITIVE_KEY_TERMS)
-            else sanitize_sensitive_data(value)
+            key: FILTERED if _is_sensitive_key(key) else sanitize_sensitive_data(value)
             for key, value in data.items()
         }
     if isinstance(data, list):
@@ -94,6 +118,35 @@ def sanitize_request_body(body: str) -> str:
     except ValueError:
         return FILTERED
     return json.dumps(sanitize_sensitive_data(data))
+
+
+def sanitize_sensitive_event_data(event: Event) -> None:
+    """Remove the values of sensitive keys from an event.
+
+    API request bodies, the local variables holding them and data attached to
+    log records can contain passwords and other user-supplied secrets.
+    """
+    stacktraces = [
+        entry.get("stacktrace")
+        for section in ("exception", "threads")
+        for entry in cast(dict, event.get(section, {})).get("values", [])
+    ]
+    stacktraces.append(event.get("stacktrace"))
+    for stacktrace in stacktraces:
+        for frame in cast(dict, stacktrace or {}).get("frames", []):
+            if frame_vars := frame.get("vars"):
+                frame["vars"] = sanitize_sensitive_data(frame_vars)
+
+    for crumb in cast(dict, event.get("breadcrumbs", {})).get("values", []):
+        if crumb_data := crumb.get("data"):
+            crumb["data"] = sanitize_sensitive_data(crumb_data)
+
+    if extra := event.get("extra"):
+        event["extra"] = sanitize_sensitive_data(extra)
+
+    request = cast(dict, event.get("request", {}))
+    if isinstance(body := request.get("data"), str):
+        request["data"] = sanitize_request_body(body)
 
 
 def filter_data(coresys: CoreSys, event: Event, hint: Hint) -> Event | None:
@@ -134,16 +187,8 @@ def filter_data(coresys: CoreSys, event: Event, hint: Hint) -> Event | None:
         if crumb.get("message"):
             crumb["message"] = sanitize_url_credentials(crumb["message"])
 
-    # API request bodies and the local variables holding them can contain
-    # passwords and other user-supplied secrets.
-    for exc_entry in cast(dict, event.get("exception", {})).get("values", []):
-        for frame in exc_entry.get("stacktrace", {}).get("frames", []):
-            if frame_vars := frame.get("vars"):
-                frame["vars"] = sanitize_sensitive_data(frame_vars)
-
+    sanitize_sensitive_event_data(event)
     request = cast(dict, event.get("request", {}))
-    if isinstance(body := request.get("data"), str):
-        request["data"] = sanitize_request_body(body)
 
     event.setdefault("extra", {}).update({"os.environ": dict(os.environ)})
     event.setdefault("user", {}).update({"id": coresys.machine_id})

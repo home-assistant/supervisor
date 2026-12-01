@@ -14,7 +14,11 @@ from supervisor.exceptions import (
     GithubContainerRegistryRateLimitExceeded,
     SupervisorUpdateError,
 )
-from supervisor.misc.filter import filter_data, sanitize_request_body
+from supervisor.misc.filter import (
+    filter_data,
+    sanitize_request_body,
+    sanitize_sensitive_data,
+)
 from supervisor.resolution.const import (
     ContextType,
     IssueType,
@@ -384,8 +388,38 @@ def test_sanitize_request_body(body: str, expected: str):
     assert sanitize_request_body(body) == expected
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        "password",
+        "access_token",
+        "bearer",
+        "psk",
+        "ssids",
+        "Set-Cookie",
+        "_csrf",
+        "XSRF-TOKEN",
+        "connect.sid",
+        "PHPSESSID",
+        "ip_address",
+        "REMOTE_ADDR",
+        "X-Forwarded-For",
+        "x_real_ip",
+    ],
+)
+def test_sanitize_sensitive_data_key(key: str):
+    """Test values of sensitive keys are removed."""
+    assert sanitize_sensitive_data({key: "secret"}) == {key: "[Filtered]"}
+
+
+@pytest.mark.parametrize("key", ["slug", "address", "inside", "ip", 1])
+def test_sanitize_sensitive_data_harmless_key(key: str | int):
+    """Test values of other keys are kept."""
+    assert sanitize_sensitive_data({key: "value"}) == {key: "value"}
+
+
 async def test_sanitize_sensitive_event_data(coresys: CoreSys):
-    """Test request body and local variables are sanitized in events."""
+    """Test sensitive values are sanitized in all sections of an event."""
     coresys.config.diagnostics = True
     event = {
         "exception": {
@@ -408,10 +442,30 @@ async def test_sanitize_sensitive_event_data(coresys: CoreSys):
                 }
             ]
         },
+        "threads": {
+            "values": [
+                {"id": 1},
+                {
+                    "id": 2,
+                    "stacktrace": {
+                        "frames": [{"vars": {"psk": "'secret'", "slug": "'x'"}}]
+                    },
+                },
+            ]
+        },
+        "stacktrace": {"frames": [{"vars": {"token": "'secret'", "slug": "'x'"}}]},
+        "breadcrumbs": {
+            "values": [
+                {"message": "no data"},
+                {"message": "data", "data": {"password": "secret", "slug": "x"}},
+            ]
+        },
+        "extra": {"password": "secret", "slug": "x"},
         "request": {"data": '{"password": "secret"}'},
     }
 
-    filtered = filter_data(coresys, event, {})
+    with patch.dict(os.environ, {}, clear=True):
+        filtered = filter_data(coresys, event, {})
 
     assert filtered["exception"]["values"][0]["stacktrace"]["frames"] == [
         {"function": "no_vars"},
@@ -424,4 +478,23 @@ async def test_sanitize_sensitive_event_data(coresys: CoreSys):
             },
         },
     ]
+    assert filtered["threads"]["values"] == [
+        {"id": 1},
+        {
+            "id": 2,
+            "stacktrace": {"frames": [{"vars": {"psk": "[Filtered]", "slug": "'x'"}}]},
+        },
+    ]
+    assert filtered["stacktrace"] == {
+        "frames": [{"vars": {"token": "[Filtered]", "slug": "'x'"}}]
+    }
+    assert filtered["breadcrumbs"]["values"] == [
+        {"message": "no data"},
+        {"message": "data", "data": {"password": "[Filtered]", "slug": "x"}},
+    ]
+    assert filtered["extra"] == {
+        "password": "[Filtered]",
+        "slug": "x",
+        "os.environ": {},
+    }
     assert filtered["request"]["data"] == '{"password": "[Filtered]"}'
