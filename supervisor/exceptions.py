@@ -4,6 +4,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from .const import OBSERVER_PORT
+from .host.const import StreamType
 
 
 class HassioError(Exception):
@@ -908,6 +909,23 @@ class AudioConfigError(AudioError, PluginConfigError):
     """Raise when the Audio config cannot be written."""
 
 
+class AudioInvalidSource(AudioError, APIError):
+    """Raise when an invalid source value is provided for an audio API."""
+
+    error_key = "audio_invalid_source"
+    message_template = "Invalid audio source {source}, must be one of: {stream_types}"
+
+    def __init__(
+        self,
+        logger: Callable[..., None] | None = None,
+        *,
+        source: str,
+    ) -> None:
+        """Initialize exception."""
+        self.extra_fields = {"source": source, "stream_types": ", ".join(StreamType)}
+        super().__init__(None, logger)
+
+
 # Apps
 
 
@@ -1021,6 +1039,10 @@ class AppConfigurationInvalidError(AppConfigurationError, APIError):
         """Initialize exception."""
         self.extra_fields = {"app": app, "validation_error": validation_error}
         super().__init__(None, logger)
+
+
+class AppConfigurationDeviceMissingError(AppConfigurationInvalidError):
+    """Raise if app configuration is invalid only because a device is missing."""
 
 
 class AppBootConfigCannotChangeError(AppsError, APIError):
@@ -1378,6 +1400,10 @@ class HostServiceError(HostError):
 
 class HostJournalGatewaydConnectionError(HostServiceError, APIError):
     """Connection to systemd-journal-gatewayd failed."""
+
+
+class HostJournalGatewaydRequestError(HostServiceError, APIError):
+    """systemd-journal-gatewayd rejected the request as invalid."""
 
 
 class HostAppArmorError(HostError):

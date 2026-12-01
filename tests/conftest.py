@@ -206,6 +206,7 @@ async def docker() -> DockerAPI:
                     events=(docker_events := MagicMock(spec=DockerEvents)),
                     system=(docker_system := MagicMock(spec=DockerSystem)),
                     volumes=MagicMock(spec=DockerVolumes),
+                    _query_json=AsyncMock(return_value={"BuildCache": []}),
                 )
             ),
         ),
@@ -312,6 +313,12 @@ async def docker() -> DockerAPI:
 
         # Clean up
         await docker_obj.unload()
+
+
+@pytest.fixture
+def build_cache_query(docker: DockerAPI) -> AsyncMock:
+    """Return the mock for Docker's build cache disk usage query."""
+    return docker.docker._query_json  # pylint: disable=protected-access
 
 
 @pytest.fixture(scope="session")
@@ -1067,6 +1074,7 @@ async def journald_logs(coresys: CoreSys) -> MagicMock:
         # The reader enters the response a second time; its reads must end
         # like an empty stream, a MagicMock chunk keeps it looping forever
         response = logs.return_value.__aenter__.return_value
+        response.status = 200
         response.__aenter__.return_value.content.read.return_value = b""
         await coresys.host.logs.load()
         yield logs

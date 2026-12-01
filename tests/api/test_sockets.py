@@ -37,6 +37,11 @@ async def _principal_repr_handler(request: web.Request) -> web.Response:
     return web.Response(text=repr(registry.principal_for(request)))
 
 
+async def _is_job_handler(request: web.Request) -> web.Response:
+    """Return whether the request handler runs within a job."""
+    return web.Response(text=str(request.app[REGISTRY].sys_jobs.is_job))
+
+
 @pytest.fixture(name="registry")
 async def fixture_registry(
     coresys: CoreSys,
@@ -45,6 +50,7 @@ async def fixture_registry(
     app = web.Application()
     app.router.add_get("/", _principal_handler)
     app.router.add_get("/principal", _principal_repr_handler)
+    app.router.add_get("/is_job", _is_job_handler)
     runner = web.AppRunner(app)
     registry = SocketRegistry(coresys, runner)
     app[REGISTRY] = registry
@@ -342,3 +348,15 @@ async def test_app_sockets(
 
     assert sockets.paths == [str(example_path)]
     assert await _get(example_path, "/principal") == "<Addon: local_example>"
+
+
+async def test_request_not_in_register_job(
+    coresys: CoreSys, registry: tuple[SocketRegistry, web.AppRunner], tmp_run_dir: Path
+):
+    """Test requests on a socket do not inherit the job that registered it."""
+    sockets, _ = registry
+    path = tmp_run_dir / "test.sock"
+
+    await sockets.register(coresys.homeassistant, path)
+
+    assert await _get(path, "/is_job") == "False"
