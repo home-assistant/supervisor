@@ -108,6 +108,10 @@ class PluginCli(PluginBase):
 
     async def start(self) -> None:
         """Run cli with a new API token."""
+        # Reject a disabled cli before it gets a token the API accepts as the host
+        if not self.enabled:
+            raise self.errors.disabled(logger=_LOGGER.error)
+
         # The mount source must exist even when the host OS socket failed to bind
         try:
             await self.sys_run_in_executor(self.sys_host.ensure_run_dirs)

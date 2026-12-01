@@ -13,6 +13,7 @@ from supervisor.coresys import CoreSys
 from supervisor.docker.cli import DockerCli
 from supervisor.docker.manager import DockerAPI
 from supervisor.exceptions import (
+    CliDisabledError,
     CliNotRunningError,
     CliStartError,
     CliStatsTimeoutError,
@@ -158,3 +159,22 @@ async def test_start_socket_folder_error(coresys: CoreSys, tmp_run_dir: Path):
         await coresys.plugins.cli.start()
 
     run.assert_not_called()
+
+
+@pytest.mark.parametrize("host_cli", [{"SUPERVISOR_HOST_CLI": "1"}], indirect=True)
+@pytest.mark.usefixtures("host_cli")
+async def test_rebuild_with_host_cli(coresys: CoreSys):
+    """Test rebuild of a disabled cli keeps it without a token."""
+    cli = coresys.plugins.cli
+
+    with (
+        patch.object(DockerCli, "stop"),
+        patch.object(DockerCli, "run") as run,
+        patch.object(type(cli), "save_data") as save_data,
+        pytest.raises(CliDisabledError),
+    ):
+        await cli.rebuild()
+
+    run.assert_not_called()
+    save_data.assert_not_called()
+    assert cli.supervisor_token is None
