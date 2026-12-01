@@ -150,6 +150,36 @@ def test_init_sentry_log_records(sentry_items: list[tuple[str, Any]]):
     ]
 
 
+def test_init_sentry_scrubs_log_record_data(sentry_items: list[tuple[str, Any]]):
+    """Test sensitive log record extras and stack info variables are scrubbed."""
+    logger = logging.getLogger("supervisor.test_sentry")
+    psk = "secret-psk"  # noqa: F841 pylint: disable=unused-variable
+    logger.info("Info message", extra={"password": "secret", "slug": "core_ssh"})
+    logger.critical(
+        "Critical message",
+        extra={"password": "secret", "slug": "core_ssh"},
+        stack_info=True,
+    )
+    sentry_sdk.flush()
+
+    assert [item_type for item_type, _ in sentry_items] == ["event"]
+    event = sentry_items[0][1]
+    assert event["extra"]["password"] == "[Filtered]"
+    assert event["extra"]["slug"] == "core_ssh"
+    crumb_data = event["breadcrumbs"]["values"][0]["data"]
+    assert crumb_data["password"] == "[Filtered]"
+    assert crumb_data["slug"] == "core_ssh"
+    frame_vars = {
+        frame["function"]: frame["vars"]
+        for frame in event["threads"]["values"][0]["stacktrace"]["frames"]
+    }
+    assert frame_vars["test_init_sentry_scrubs_log_record_data"]["psk"] == "[Filtered]"
+    assert frame_vars["_log"]["extra"] == {
+        "password": "[Filtered]",
+        "slug": "'core_ssh'",
+    }
+
+
 def test_init_sentry_message_without_stacktrace(sentry_items: list[tuple[str, Any]]):
     """Test message events carry no stack trace which would change grouping."""
     sentry_sdk.capture_message("Unknown value", level="warning")
@@ -181,6 +211,9 @@ async def test_init_sentry_request_data(
             "X-Supervisor-Token": "secret",
             "X-Hassio-Key": "secret",
             "X-Forwarded-For": "203.0.113.7",
+            "Cookie": "ingress_session=secret",
+            "PSK": "secret",
+            "SSID": "secret",
             "X-Hass-Source": "core.handler",
         },
     )
@@ -195,6 +228,9 @@ async def test_init_sentry_request_data(
     assert request["headers"]["X-Supervisor-Token"] == "[Filtered]"
     assert request["headers"]["X-Hassio-Key"] == "[Filtered]"
     assert request["headers"]["X-Forwarded-For"] == "[Filtered]"
+    assert request["headers"]["Cookie"] == "[Filtered]"
+    assert request["headers"]["PSK"] == "[Filtered]"
+    assert request["headers"]["SSID"] == "[Filtered]"
     assert request["headers"]["X-Hass-Source"] == "core.handler"
     assert request["query_string"] == "token=%5BFiltered%5D&plain=1"
     assert request["data"] == '{"name": "My backup", "password": "[Filtered]"}'

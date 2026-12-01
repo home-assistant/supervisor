@@ -44,7 +44,7 @@ def init_sentry(coresys: CoreSys) -> None:
                 "http_headers": {
                     "request": {
                         "mode": "denylist",
-                        "terms": ["x-forwarded-for", "x-real-ip"],
+                        "terms": ["psk", "ssid", "x-forwarded-for", "x-real-ip"],
                     }
                 },
             },
