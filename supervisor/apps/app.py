@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Generator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
 from datetime import datetime
 from functools import partial
@@ -1255,7 +1255,12 @@ class App(AppModel):
             self.path_run_supervisor / SOCKET_NAME_SUPERVISOR
         )
         try:
-            await self.instance.remove(remove_image=remove_image)
+            async with (
+                self.sys_docker.release_build_cache()
+                if remove_image and self.need_build
+                else nullcontext()
+            ):
+                await self.instance.remove(remove_image=remove_image)
         except DockerError as err:
             _LOGGER.error("Could not remove image for app %s: %s", self.slug, err)
             raise AppUnknownError(app=self.slug) from err
@@ -1331,6 +1336,7 @@ class App(AppModel):
             raise StoreAppNotFoundError(app=self.slug)
 
         old_image = self.image
+        old_need_build = self.need_build
         # Cache data to prevent races with other updates to global
         store = self.app_store.clone()
 
@@ -1365,7 +1371,10 @@ class App(AppModel):
             # Cleanup
             with suppress(DockerError):
                 await self.instance.cleanup(
-                    old_image=old_image, image=store.image, version=store.version
+                    old_image=old_image,
+                    image=store.image,
+                    version=store.version,
+                    old_need_build=old_need_build,
                 )
 
             # Setup/Fix AppArmor profile
@@ -1401,25 +1410,35 @@ class App(AppModel):
 
         last_state: AppState = self.state
         try:
-            # remove docker container and image but not app config
-            try:
-                await self.instance.remove()
-            except DockerError as err:
-                _LOGGER.error("Could not remove image for app %s: %s", self.slug, err)
-                raise AppUnknownError(app=self.slug) from err
+            # Span removal and build so layers the new image reuses are kept
+            async with (
+                self.sys_docker.release_build_cache()
+                if self.need_build
+                else nullcontext()
+            ):
+                # remove docker container and image but not app config
+                try:
+                    await self.instance.remove()
+                except DockerError as err:
+                    _LOGGER.error(
+                        "Could not remove image for app %s: %s", self.slug, err
+                    )
+                    raise AppUnknownError(app=self.slug) from err
 
-            try:
-                await self.instance.install(self.version, arch=arch)
-            except DockerBuildError as err:
-                _LOGGER.error("Could not build image for app %s: %s", self.slug, err)
-                raise AppBuildFailedUnknownError(app=self.slug) from err
-            except DockerRegistryAuthError:
-                raise
-            except DockerError as err:
-                _LOGGER.error(
-                    "Could not pull image to update app %s: %s", self.slug, err
-                )
-                raise AppUnknownError(app=self.slug) from err
+                try:
+                    await self.instance.install(self.version, arch=arch)
+                except DockerBuildError as err:
+                    _LOGGER.error(
+                        "Could not build image for app %s: %s", self.slug, err
+                    )
+                    raise AppBuildFailedUnknownError(app=self.slug) from err
+                except DockerRegistryAuthError:
+                    raise
+                except DockerError as err:
+                    _LOGGER.error(
+                        "Could not pull image to update app %s: %s", self.slug, err
+                    )
+                    raise AppUnknownError(app=self.slug) from err
 
             if self.app_store:
                 await self.sys_apps.data.update(self.app_store)
