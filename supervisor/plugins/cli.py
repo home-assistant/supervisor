@@ -5,11 +5,12 @@ Code: https://github.com/home-assistant/plugin-cli
 
 from collections.abc import Awaitable
 import logging
+import os
 import secrets
 
 from awesomeversion import AwesomeVersion
 
-from ..const import ATTR_ACCESS_TOKEN
+from ..const import ATTR_ACCESS_TOKEN, ENV_SUPERVISOR_HOST_CLI
 from ..coresys import CoreSys
 from ..docker.cli import DockerCli
 from ..docker.const import ContainerState
@@ -31,7 +32,6 @@ from ..jobs.decorator import Job
 from .base import PluginBase, PluginErrors
 from .const import (
     FILE_HASSIO_CLI,
-    OS_HOST_CLI_MIN_VERSION,
     PLUGIN_UPDATE_CONDITIONS,
     WATCHDOG_THROTTLE_MAX_CALLS,
     WATCHDOG_THROTTLE_PERIOD,
@@ -67,16 +67,12 @@ class PluginCli(PluginBase):
     @property
     def enabled(self) -> bool:
         """Return True if the plugin is enabled and the host OS has no ha of its own."""
-        return not self._host_has_cli() and super().enabled
+        return not self.host_has_cli and super().enabled
 
-    def _host_has_cli(self) -> bool:
-        """Return True if the OS ships ha talking to the host OS socket."""
-        return (
-            OS_HOST_CLI_MIN_VERSION is not None
-            and self.sys_os.available
-            and self.sys_os.version is not None
-            and self.sys_os.version >= OS_HOST_CLI_MIN_VERSION
-        )
+    @property
+    def host_has_cli(self) -> bool:
+        """Return True if the host OS ships ha talking to the host OS socket."""
+        return os.environ.get(ENV_SUPERVISOR_HOST_CLI) == "1"
 
     @property
     def default_image(self) -> str:

@@ -1,8 +1,10 @@
 """Test cli plugin."""
 
 import asyncio
+from collections.abc import Generator
+import os
 from pathlib import Path
-from unittest.mock import AsyncMock, PropertyMock, patch
+from unittest.mock import AsyncMock, patch
 
 from awesomeversion import AwesomeVersion
 import pytest
@@ -20,7 +22,6 @@ from supervisor.exceptions import (
     DockerError,
     DockerStatsTimeoutError,
 )
-from supervisor.os.manager import OSManager
 
 
 async def test_stats_not_running(coresys: CoreSys):
@@ -68,46 +69,34 @@ async def test_stats_unknown_error(coresys: CoreSys):
         await coresys.plugins.cli.stats()
 
 
-@pytest.fixture(name="os_version")
-def fixture_os_version(request: pytest.FixtureRequest) -> None:
-    """Mock HAOS at the version in the param, or no HAOS for None."""
-    version = AwesomeVersion(request.param) if request.param else None
-    with (
-        patch.object(
-            OSManager, "available", new=PropertyMock(return_value=bool(version))
-        ),
-        patch.object(OSManager, "version", new=PropertyMock(return_value=version)),
-        patch("supervisor.plugins.cli.OS_HOST_CLI_MIN_VERSION", AwesomeVersion("18.0")),
-    ):
+@pytest.fixture(name="host_cli")
+def fixture_host_cli(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Generator[None]:
+    """Set SUPERVISOR_HOST_CLI as given in the param dict, unset if missing."""
+    monkeypatch.delenv("SUPERVISOR_HOST_CLI", raising=False)
+    with patch.dict(os.environ, request.param):
         yield
 
 
 @pytest.mark.parametrize(
-    ("os_version", "enabled"),
+    ("host_cli", "enabled"),
     [
-        pytest.param("18.0", False, id="haos-with-ha"),
-        pytest.param("18.1.dev20270101", False, id="haos-dev-with-ha"),
-        pytest.param("17.3", True, id="haos-without-ha"),
-        pytest.param(None, True, id="not-haos"),
+        pytest.param({"SUPERVISOR_HOST_CLI": "1"}, False, id="host-cli"),
+        pytest.param({"SUPERVISOR_HOST_CLI": "0"}, True, id="host-cli-off"),
+        pytest.param({"SUPERVISOR_HOST_CLI": ""}, True, id="host-cli-empty"),
+        pytest.param({}, True, id="host-cli-unset"),
     ],
-    indirect=["os_version"],
+    indirect=["host_cli"],
 )
-@pytest.mark.usefixtures("os_version")
-async def test_enabled_by_os_version(coresys: CoreSys, enabled: bool):
-    """Test the cli plugin is disabled on an OS that ships ha itself."""
+@pytest.mark.usefixtures("host_cli")
+async def test_enabled_by_host_cli(coresys: CoreSys, enabled: bool):
+    """Test the cli plugin is disabled when the host OS ships ha itself."""
     assert coresys.plugins.cli.enabled is enabled
 
 
-@pytest.mark.parametrize("os_version", ["99.0"], indirect=True)
-@pytest.mark.usefixtures("os_version")
-async def test_enabled_while_os_version_unreleased(coresys: CoreSys):
-    """Test the cli plugin stays enabled until the first OS with ha is set."""
-    with patch("supervisor.plugins.cli.OS_HOST_CLI_MIN_VERSION", None):
-        assert coresys.plugins.cli.enabled is True
-
-
-@pytest.mark.parametrize("os_version", ["18.0"], indirect=True)
-@pytest.mark.usefixtures("os_version")
+@pytest.mark.parametrize("host_cli", [{"SUPERVISOR_HOST_CLI": "1"}], indirect=True)
+@pytest.mark.usefixtures("host_cli")
 async def test_load_with_host_cli(coresys: CoreSys):
     """Test load removes the cli container and image and drops the token."""
     cli = coresys.plugins.cli
@@ -131,10 +120,10 @@ async def test_load_with_host_cli(coresys: CoreSys):
     assert cli.supervisor_token is None
 
 
-@pytest.mark.parametrize("os_version", ["17.3"], indirect=True)
-@pytest.mark.usefixtures("os_version")
+@pytest.mark.parametrize("host_cli", [{}], indirect=True)
+@pytest.mark.usefixtures("host_cli")
 async def test_load_without_host_cli_installs(coresys: CoreSys):
-    """Test load installs the cli plugin again on an OS without ha."""
+    """Test load installs the cli plugin again when the host OS has no ha."""
     cli = coresys.plugins.cli
     cli.version = None
 
