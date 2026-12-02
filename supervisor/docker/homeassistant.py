@@ -1,5 +1,6 @@
 """Init file for Supervisor Docker object."""
 
+import asyncio
 from ipaddress import IPv4Address
 import logging
 import re
@@ -38,6 +39,7 @@ from .interface import CommandReturn, DockerInterface
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 _VERIFY_TRUST: AwesomeVersion = AwesomeVersion("2021.5.0")
+_TOKEN_INSPECTION_TIMEOUT = 10
 HASS_DOCKER_NAME: str = "homeassistant"
 ENV_S6_GRACETIME = re.compile(r"^S6_SERVICES_GRACETIME=([0-9]+)$")
 ENV_RESTORE_JOB_ID = "SUPERVISOR_RESTORE_JOB_ID"
@@ -77,7 +79,13 @@ class DockerHomeAssistant(DockerInterface):
 
     async def container_uses_supervisor_token(self, token: str) -> bool:
         """Check whether the existing Core container has the given token."""
-        if not (container := await self._get_container()):
+        try:
+            async with asyncio.timeout(_TOKEN_INSPECTION_TIMEOUT):
+                container = await self._get_container()
+        except TimeoutError:
+            return False
+
+        if not container:
             return False
 
         environment = dict(

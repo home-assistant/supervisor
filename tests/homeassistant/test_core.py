@@ -766,6 +766,31 @@ async def test_failed_start_preserves_issued_token(
     assert coresys.homeassistant.supervisor_token == expected_token
 
 
+async def test_failed_start_preserves_error_when_token_inspection_times_out(
+    coresys: CoreSys, container: DockerContainer
+) -> None:
+    """Keep the original Docker error when the recovery inspection stalls."""
+    run_error = DockerAPIError("Container name is in use")
+    coresys.homeassistant.supervisor_token = "a" * 112
+    container.show.reset_mock()
+    container.show.side_effect = asyncio.Event().wait
+
+    with (
+        patch("supervisor.docker.homeassistant._TOKEN_INSPECTION_TIMEOUT", 0),
+        patch.object(HomeAssistant, "save_data") as save_data,
+        patch.object(DockerHomeAssistant, "is_running", return_value=False),
+        patch.object(DockerHomeAssistant, "is_initialize", return_value=False),
+        patch.object(DockerHomeAssistant, "run", side_effect=run_error),
+        pytest.raises(HomeAssistantError) as error,
+    ):
+        async with asyncio.timeout(1):
+            await coresys.homeassistant.core.start()
+
+    assert error.value.__cause__ is run_error
+    container.show.assert_awaited_once()
+    save_data.assert_awaited_once()
+
+
 @pytest.mark.usefixtures("path_extern")
 async def test_start_existing_container(coresys: CoreSys, container: DockerContainer):
     """Test starting Home Assistant when container exists and is viable."""
