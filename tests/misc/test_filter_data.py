@@ -461,7 +461,10 @@ async def test_sanitize_sensitive_event_data(coresys: CoreSys):
             ]
         },
         "extra": {"password": "secret", "slug": "x"},
-        "request": {"data": '{"password": "secret"}'},
+        "request": {
+            "headers": {"X_Real_IP": "203.0.113.7", "Accept": "*/*"},
+            "data": '{"password": "secret"}',
+        },
     }
 
     with patch.dict(os.environ, {}, clear=True):
@@ -497,4 +500,7 @@ async def test_sanitize_sensitive_event_data(coresys: CoreSys):
         "slug": "x",
         "os.environ": {},
     }
-    assert filtered["request"]["data"] == '{"password": "[Filtered]"}'
+    assert filtered["request"] == {
+        "headers": {"X_Real_IP": "[Filtered]", "Accept": "*/*"},
+        "data": '{"password": "[Filtered]"}',
+    }

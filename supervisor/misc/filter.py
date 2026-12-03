@@ -145,6 +145,8 @@ def sanitize_sensitive_event_data(event: Event) -> None:
         event["extra"] = sanitize_sensitive_data(extra)
 
     request = cast(dict, event.get("request", {}))
+    if headers := request.get("headers"):
+        request["headers"] = sanitize_sensitive_data(headers)
     if isinstance(body := request.get("data"), str):
         request["data"] = sanitize_request_body(body)
 

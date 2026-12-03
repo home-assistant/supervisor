@@ -214,6 +214,8 @@ async def test_init_sentry_request_data(
             "Cookie": "ingress_session=secret",
             "PSK": "secret",
             "SSID": "secret",
+            "Remote-Addr": "203.0.113.7",
+            "Symfony": "secret",
             "X-Hass-Source": "core.handler",
         },
     )
@@ -231,6 +233,8 @@ async def test_init_sentry_request_data(
     assert request["headers"]["Cookie"] == "[Filtered]"
     assert request["headers"]["PSK"] == "[Filtered]"
     assert request["headers"]["SSID"] == "[Filtered]"
+    assert request["headers"]["Remote-Addr"] == "[Filtered]"
+    assert request["headers"]["Symfony"] == "[Filtered]"
     assert request["headers"]["X-Hass-Source"] == "core.handler"
     assert request["query_string"] == "token=%5BFiltered%5D&plain=1"
     assert request["data"] == '{"name": "My backup", "password": "[Filtered]"}'
