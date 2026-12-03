@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncGenerator, Generator
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 import shutil
@@ -454,6 +455,40 @@ async def fixture_imported_wifi_settings_service(
         "data": Variant("a{ss}", {"io.home-assistant.import": "supervisor"})
     }
     network_manager_services["network_settings"].connections.append(service.object_path)
+    return service
+
+
+@pytest.fixture(name="active_wifi_settings_service")
+async def fixture_active_wifi_settings_service(
+    network_manager_services: dict[str, DBusServiceMock | dict[str, DBusServiceMock]],
+    dbus_session_bus: MessageBus,
+) -> ConnectionSettingsService:
+    """Store a wifi profile of Supervisor's own, active on wlan0."""
+    services = await mock_dbus_services(
+        {
+            "network_connection_settings": "/org/freedesktop/NetworkManager/Settings/3",
+            "network_active_connection": (
+                "/org/freedesktop/NetworkManager/ActiveConnection/3"
+            ),
+        },
+        dbus_session_bus,
+    )
+    service = services["network_connection_settings"]
+    service.settings["connection"] |= {
+        "id": Variant("s", "Supervisor wlan0"),
+        "interface-name": Variant("s", "wlan0"),
+        "type": Variant("s", "802-11-wireless"),
+    }
+    network_manager_services["network_settings"].connections.append(service.object_path)
+
+    # Instance copy, the module level fixture is shared between tests
+    device = network_manager_services["network_device"][
+        "/org/freedesktop/NetworkManager/Devices/3"
+    ]
+    device.fixture = replace(
+        device.fixture,
+        ActiveConnection="/org/freedesktop/NetworkManager/ActiveConnection/3",
+    )
     return service
 
 
