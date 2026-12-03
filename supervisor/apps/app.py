@@ -2095,19 +2095,23 @@ class App(AppModel):
                     continue
                 return
 
-            # Stopped by the user, watchdog turned off or uninstalled
+            # Uninstalled, watchdog turned off or stopped by the user. Uninstalled
+            # first, the other checks need the app's stored data.
             if (
-                not self.watchdog
+                self.sys_apps.get_local_only(self.slug) is not self
+                or not self.watchdog
                 or self._manual_stop
-                or self.sys_apps.get_local_only(self.slug) is not self
             ):
                 return
+
+            # An uninstall during the restart drops the data the name is read from
+            name = self.name
 
             # The last start succeeded but the app went down again
             if attempts >= WATCHDOG_MAX_ATTEMPTS:
                 _LOGGER.error(
                     "Watchdog gave up on app %s, still %s after %s attempts",
-                    self.name,
+                    name,
                     state,
                     attempts,
                 )
@@ -2119,16 +2123,14 @@ class App(AppModel):
                 delay = WATCHDOG_RETRY_SECONDS * (1 << max(attempts - 1, 0))
                 _LOGGER.debug(
                     "Watchdog will retry app %s in %s seconds (attempt %s)",
-                    self.name,
+                    name,
                     delay,
                     attempts + 1,
                 )
                 await asyncio.sleep(delay)
                 continue
 
-            _LOGGER.warning(
-                "Watchdog found app %s is %s, restarting...", self.name, state
-            )
+            _LOGGER.warning("Watchdog found app %s is %s, restarting...", name, state)
             attempts += 1
             needs_backoff = True
             try:
@@ -2138,33 +2140,33 @@ class App(AppModel):
 
                 await (await self.start())
             except AppPortConflict as err:
-                _LOGGER.warning("Watchdog cannot restart app %s: %s", self.name, err)
+                _LOGGER.warning("Watchdog cannot restart app %s: %s", name, err)
                 return
             except AppConfigurationDeviceMissingError:
                 # The device may come back, e.g. a replugged USB radio
-                _LOGGER.error("Watchdog restart of app %s failed!", self.name)
+                _LOGGER.error("Watchdog restart of app %s failed!", name)
                 if attempts >= WATCHDOG_MAX_ATTEMPTS:
                     # Not critical, that level is reported to Sentry
                     _LOGGER.error(
                         "Watchdog cannot restart app %s, device still missing "
                         "after %s attempts",
-                        self.name,
+                        name,
                         attempts,
                     )
                     return
             except AppConfigurationInvalidError:
                 _LOGGER.error(
                     "Watchdog cannot restart app %s until its options are fixed",
-                    self.name,
+                    name,
                 )
                 return
             except AppsError as err:
-                _LOGGER.error("Watchdog restart of app %s failed!", self.name)
+                _LOGGER.error("Watchdog restart of app %s failed!", name)
                 await async_capture_exception(err)
                 if attempts >= WATCHDOG_MAX_ATTEMPTS:
                     _LOGGER.critical(
                         "Watchdog cannot restart app %s, failed all %s attempts",
-                        self.name,
+                        name,
                         attempts,
                     )
                     return

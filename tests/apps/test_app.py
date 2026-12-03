@@ -910,6 +910,8 @@ def _disable_watchdog(app: App) -> None:
 def _uninstall_app(app: App) -> None:
     """Remove the app as uninstall does."""
     app.sys_apps.local.pop(app.slug)
+    app.sys_apps.data.system.pop(app.slug)
+    app.sys_apps.data.user.pop(app.slug)
 
 
 @pytest.mark.parametrize(
