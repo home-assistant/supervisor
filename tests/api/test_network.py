@@ -1,5 +1,6 @@
 """Test network API."""
 
+from collections.abc import Generator
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -9,9 +10,12 @@ import pytest
 
 from supervisor.const import DOCKER_IPV4_NETWORK_MASK, DOCKER_NETWORK
 from supervisor.coresys import CoreSys
-from supervisor.host.configuration import WifiConfig
+from supervisor.dbus.const import DeviceType
+from supervisor.dbus.network.interface import NetworkInterface
+from supervisor.host.configuration import Interface, WifiConfig
 from supervisor.host.const import AuthMethod, WifiMode
 
+from tests.common import API_RECORD_DIR_ENV
 from tests.const import (
     TEST_INTERFACE_ETH_MAC,
     TEST_INTERFACE_ETH_NAME,
@@ -563,3 +567,95 @@ async def test_api_network_interface_update_non_utf8_ssid(
     assert len(network_manager_service.AddAndActivateConnection.calls) == 1
     settings = network_manager_service.AddAndActivateConnection.calls[0][0]
     assert settings["802-11-wireless"]["ssid"] == Variant("ay", expected_ssid)
+
+
+@pytest.fixture(name="unsupported_auth_wifi")
+def fixture_unsupported_auth_wifi() -> Generator[None]:
+    """Report a stored wifi profile with an unsupported auth method."""
+
+    def map_nm_wifi(inet: NetworkInterface, _: Any) -> WifiConfig | None:
+        if inet.type != DeviceType.WIRELESS:
+            return None
+        return WifiConfig(
+            mode=WifiMode.INFRASTRUCTURE,
+            ssid=b"EnterpriseNetwork",
+            auth=AuthMethod.UNSUPPORTED,
+            psk=None,
+            signal=80,
+        )
+
+    with patch.object(Interface, "_map_nm_wifi", side_effect=map_nm_wifi):
+        yield
+
+
+@pytest.mark.parametrize(
+    "user_agent",
+    [
+        pytest.param("AioHASupervisor/0.11.0", id="old_client_library"),
+        pytest.param("AioHASupervisor/0.11.0 Python/3.14", id="client_library_suffix"),
+    ],
+)
+@pytest.mark.usefixtures("unsupported_auth_wifi")
+async def test_api_network_info_hides_unknown_wifi_auth_from_old_client(
+    api_client: TestClient, user_agent: str
+):
+    """Test wifi with an auth method old client libraries cannot parse is hidden."""
+    headers = {"User-Agent": user_agent}
+
+    resp = await api_client.get("/network/info", headers=headers)
+    result = await resp.json()
+    interfaces = {inet["interface"]: inet for inet in result["data"]["interfaces"]}
+    assert interfaces[TEST_INTERFACE_WLAN_NAME]["wifi"] is None
+
+    resp = await api_client.get(
+        f"/network/interface/{TEST_INTERFACE_WLAN_NAME}/info", headers=headers
+    )
+    result = await resp.json()
+    assert result["data"]["wifi"] is None
+
+
+@pytest.mark.parametrize(
+    "request_kwargs",
+    [
+        pytest.param(
+            {"headers": {"User-Agent": "AioHASupervisor/0.12.0"}}, id="client_library"
+        ),
+        pytest.param(
+            {"headers": {"User-Agent": "AioHASupervisor/0.0.0"}},
+            id="dev_client_library",
+        ),
+        pytest.param(
+            {"headers": {"User-Agent": "AioHASupervisor/wat"}}, id="invalid_version"
+        ),
+        pytest.param(
+            {"headers": {"User-Agent": "HomeAssistant/2026.10.0"}}, id="other_client"
+        ),
+        pytest.param({"skip_auto_headers": ["User-Agent"]}, id="no_user_agent"),
+    ],
+)
+@pytest.mark.usefixtures("unsupported_auth_wifi")
+async def test_api_network_info_unknown_wifi_auth(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    request_kwargs: dict[str, Any],
+):
+    """Test wifi with an auth method unknown to old client libraries is reported."""
+    # Released client libraries cannot parse these responses and never get
+    # them, keep them out of the records replayed by their compat check.
+    monkeypatch.delenv(API_RECORD_DIR_ENV, raising=False)
+
+    resp = await api_client.get("/network/info", **request_kwargs)
+    result = await resp.json()
+    interfaces = {inet["interface"]: inet for inet in result["data"]["interfaces"]}
+    assert interfaces[TEST_INTERFACE_WLAN_NAME]["wifi"]["auth"] == "unsupported"
+
+    resp = await api_client.get(
+        f"/network/interface/{TEST_INTERFACE_WLAN_NAME}/info", **request_kwargs
+    )
+    result = await resp.json()
+    assert result["data"]["wifi"] == {
+        "mode": "infrastructure",
+        "auth": "unsupported",
+        "ssid": "EnterpriseNetwork",
+        "signal": 80,
+    }

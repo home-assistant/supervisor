@@ -6,6 +6,7 @@ from ipaddress import IPv4Address, IPv4Interface, IPv6Address, IPv6Interface
 from typing import Any
 
 from aiohttp import web
+from awesomeversion import AwesomeVersion
 import voluptuous as vol
 
 from ..const import (
@@ -76,7 +77,15 @@ from ..host.configuration import (
     ssid_to_str,
 )
 from ..host.const import PSK_AUTH_METHODS, AuthMethod, InterfaceType, WifiMode
-from .utils import api_process, api_validate
+from .utils import api_process, api_validate, client_library_version
+
+# aiohasupervisor before 0.12.0 fails to parse a wifi auth method other than
+# these, which breaks the hassio integration in Core. Hide the wifi
+# configuration of such a profile from those clients.
+CLIENT_LIBRARY_WIFI_AUTH_MIN_VERSION = AwesomeVersion("0.12.0")
+_CLIENT_LIBRARY_LEGACY_WIFI_AUTH = frozenset(
+    {AuthMethod.OPEN, AuthMethod.WEP, AuthMethod.WPA_PSK}
+)
 
 _SCHEMA_IPV4_CONFIG = vol.Schema(
     {
@@ -300,8 +309,18 @@ def vlan_struct(config: VlanConfig) -> dict[str, Any]:
     }
 
 
-def interface_struct_v1(interface: Interface) -> dict[str, Any]:
-    """Return a dict with information of a interface to be used in th API."""
+def interface_struct_v1(
+    interface: Interface, *, legacy_wifi_auth: bool = False
+) -> dict[str, Any]:
+    """Return a dict with information of a interface to be used in th API.
+
+    ``legacy_wifi_auth`` hides a wifi configuration whose auth method is
+    unknown to old client library versions.
+    """
+    wifi = interface.wifi
+    if legacy_wifi_auth and wifi and wifi.auth not in _CLIENT_LIBRARY_LEGACY_WIFI_AUTH:
+        wifi = None
+
     return {
         ATTR_INTERFACE: interface.name,
         ATTR_TYPE: interface.type,
@@ -315,7 +334,7 @@ def interface_struct_v1(interface: Interface) -> dict[str, Any]:
         ATTR_IPV6: ip6config_struct(interface.ipv6, interface.ipv6setting)
         if interface.ipv6 and interface.ipv6setting
         else None,
-        ATTR_WIFI: wifi_struct(interface.wifi) if interface.wifi else None,
+        ATTR_WIFI: wifi_struct(wifi) if wifi else None,
         ATTR_VLAN: vlan_struct(interface.vlan) if interface.vlan else None,
         ATTR_MDNS: interface.mdns,
         ATTR_LLMNR: interface.llmnr,
@@ -433,6 +452,15 @@ def interface_struct(resolved: ResolvedInterface) -> dict[str, Any]:
     }
 
 
+def _client_needs_legacy_wifi_auth(request: web.Request) -> bool:
+    """Return true for a client library version limited to legacy wifi auth."""
+    client_version = client_library_version(request)
+    return (
+        client_version is not None
+        and client_version < CLIENT_LIBRARY_WIFI_AUTH_MIN_VERSION
+    )
+
+
 def accesspoint_struct(accesspoint: AccessPoint) -> dict[str, Any]:
     """Return a dict for AccessPoint."""
     return {
@@ -464,11 +492,12 @@ class APINetwork(CoreSysAttributes):
         raise APINotFound(f"Interface {name} does not exist") from None
 
     @api_process
-    async def info_v1(self, _: web.Request) -> dict[str, Any]:
+    async def info_v1(self, request: web.Request) -> dict[str, Any]:
         """Return network information."""
+        legacy_wifi_auth = _client_needs_legacy_wifi_auth(request)
         return {
             ATTR_INTERFACES: [
-                interface_struct_v1(interface)
+                interface_struct_v1(interface, legacy_wifi_auth=legacy_wifi_auth)
                 for interface in self.sys_host.network.interfaces
             ],
             ATTR_DOCKER: {
@@ -486,7 +515,9 @@ class APINetwork(CoreSysAttributes):
         """Return network information for a interface."""
         interface = self._get_interface(request.match_info[ATTR_INTERFACE])
 
-        return interface_struct_v1(interface)
+        return interface_struct_v1(
+            interface, legacy_wifi_auth=_client_needs_legacy_wifi_auth(request)
+        )
 
     async def _get_resolved_interface(self, name: str) -> ResolvedInterface:
         """Get a resolved interface (state+config) by name for the v2 API.
