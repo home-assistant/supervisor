@@ -109,19 +109,22 @@ class Updater(FileConfiguration, CoreSysAttributes):
         ):
             return unrestricted
 
-        current_major = str(self.sys_os.version.major)
-        # Check if there's an upgrade path for current major version
-        if current_major in upgrade_map:
-            last_in_major = AwesomeVersion(upgrade_map[current_major])
-            # If we're not at the last version in our major, upgrade to that first
-            if self.sys_os.version != last_in_major:
-                return last_in_major
-            # If we are at the last version in our major, check for next major
-            next_major = str(int(self.sys_os.version.major) + 1)
-            if next_major in upgrade_map:
-                return AwesomeVersion(upgrade_map[next_major])
+        # A major's map entry is the minimum version needed to move past that major
+        current_major = int(self.sys_os.version.major)
+        if (min_in_major := upgrade_map.get(str(current_major))) and (
+            self.sys_os.version < AwesomeVersion(min_in_major)
+        ):
+            return AwesomeVersion(min_in_major)
 
-        # Fall back to unrestricted version
+        # Stop at the lowest later major that has an entry
+        later_majors = [
+            int(major)
+            for major in upgrade_map
+            if major.isdigit() and int(major) > current_major
+        ]
+        if later_majors:
+            return AwesomeVersion(upgrade_map[str(min(later_majors))])
+
         return unrestricted
 
     @property
