@@ -61,6 +61,7 @@ class VlanProperties:
 
     id: int
     parent: str | None
+    flags: int | None = None
 
 
 @dataclass(slots=True)

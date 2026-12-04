@@ -118,43 +118,6 @@ def _get_ipv6_connection_settings(
     ipv6 = {}
     if not ipv6setting or ipv6setting.method == InterfaceMethod.AUTO:
         ipv6[CONF_ATTR_IP_METHOD] = Variant("s", "auto")
-        if ipv6setting:
-            if ipv6setting.addr_gen_mode == InterfaceAddrGenMode.EUI64:
-                ipv6[CONF_ATTR_IPV6_ADDR_GEN_MODE] = Variant(
-                    "i", NMInterfaceAddrGenMode.EUI64.value
-                )
-            elif (
-                not support_addr_gen_mode_defaults
-                or ipv6setting.addr_gen_mode == InterfaceAddrGenMode.STABLE_PRIVACY
-            ):
-                ipv6[CONF_ATTR_IPV6_ADDR_GEN_MODE] = Variant(
-                    "i", NMInterfaceAddrGenMode.STABLE_PRIVACY.value
-                )
-            elif ipv6setting.addr_gen_mode == InterfaceAddrGenMode.DEFAULT_OR_EUI64:
-                ipv6[CONF_ATTR_IPV6_ADDR_GEN_MODE] = Variant(
-                    "i", NMInterfaceAddrGenMode.DEFAULT_OR_EUI64.value
-                )
-            else:
-                ipv6[CONF_ATTR_IPV6_ADDR_GEN_MODE] = Variant(
-                    "i", NMInterfaceAddrGenMode.DEFAULT.value
-                )
-
-            if ipv6setting.ip6_privacy == InterfaceIp6Privacy.DISABLED:
-                ipv6[CONF_ATTR_IPV6_PRIVACY] = Variant(
-                    "i", NMInterfaceIp6Privacy.DISABLED.value
-                )
-            elif ipv6setting.ip6_privacy == InterfaceIp6Privacy.ENABLED_PREFER_PUBLIC:
-                ipv6[CONF_ATTR_IPV6_PRIVACY] = Variant(
-                    "i", NMInterfaceIp6Privacy.ENABLED_PREFER_PUBLIC.value
-                )
-            elif ipv6setting.ip6_privacy == InterfaceIp6Privacy.ENABLED:
-                ipv6[CONF_ATTR_IPV6_PRIVACY] = Variant(
-                    "i", NMInterfaceIp6Privacy.ENABLED.value
-                )
-            else:
-                ipv6[CONF_ATTR_IPV6_PRIVACY] = Variant(
-                    "i", NMInterfaceIp6Privacy.DEFAULT.value
-                )
     elif ipv6setting.method == InterfaceMethod.DISABLED:
         ipv6[CONF_ATTR_IP_METHOD] = Variant("s", "link-local")
     elif ipv6setting.method == InterfaceMethod.STATIC:
@@ -176,6 +139,44 @@ def _get_ipv6_connection_settings(
         raise RuntimeError("Invalid IPv6 InterfaceMethod")
 
     if ipv6setting:
+        # Also shapes the link-local address, so it applies to every method
+        if ipv6setting.addr_gen_mode == InterfaceAddrGenMode.EUI64:
+            ipv6[CONF_ATTR_IPV6_ADDR_GEN_MODE] = Variant(
+                "i", NMInterfaceAddrGenMode.EUI64.value
+            )
+        elif (
+            not support_addr_gen_mode_defaults
+            or ipv6setting.addr_gen_mode == InterfaceAddrGenMode.STABLE_PRIVACY
+        ):
+            ipv6[CONF_ATTR_IPV6_ADDR_GEN_MODE] = Variant(
+                "i", NMInterfaceAddrGenMode.STABLE_PRIVACY.value
+            )
+        elif ipv6setting.addr_gen_mode == InterfaceAddrGenMode.DEFAULT_OR_EUI64:
+            ipv6[CONF_ATTR_IPV6_ADDR_GEN_MODE] = Variant(
+                "i", NMInterfaceAddrGenMode.DEFAULT_OR_EUI64.value
+            )
+        else:
+            ipv6[CONF_ATTR_IPV6_ADDR_GEN_MODE] = Variant(
+                "i", NMInterfaceAddrGenMode.DEFAULT.value
+            )
+
+        if ipv6setting.ip6_privacy == InterfaceIp6Privacy.DISABLED:
+            ipv6[CONF_ATTR_IPV6_PRIVACY] = Variant(
+                "i", NMInterfaceIp6Privacy.DISABLED.value
+            )
+        elif ipv6setting.ip6_privacy == InterfaceIp6Privacy.ENABLED_PREFER_PUBLIC:
+            ipv6[CONF_ATTR_IPV6_PRIVACY] = Variant(
+                "i", NMInterfaceIp6Privacy.ENABLED_PREFER_PUBLIC.value
+            )
+        elif ipv6setting.ip6_privacy == InterfaceIp6Privacy.ENABLED:
+            ipv6[CONF_ATTR_IPV6_PRIVACY] = Variant(
+                "i", NMInterfaceIp6Privacy.ENABLED.value
+            )
+        else:
+            ipv6[CONF_ATTR_IPV6_PRIVACY] = Variant(
+                "i", NMInterfaceIp6Privacy.DEFAULT.value
+            )
+
         if ipv6setting.route_metric is not None:
             ipv6[CONF_ATTR_IP_ROUTE_METRIC] = Variant("i", ipv6setting.route_metric)
 
@@ -263,11 +264,20 @@ def get_connection_from_interface(
         else:
             conn[CONF_ATTR_CONNECTION]["interface-name"] = Variant("s", interface.name)
 
-    conn[CONF_ATTR_IPV4] = _get_ipv4_connection_settings(interface.ipv4setting)
+    # Omitting a section leaves the stored one untouched on update
+    if not (
+        interface.ipv4setting
+        and interface.ipv4setting.method == InterfaceMethod.UNSUPPORTED
+    ):
+        conn[CONF_ATTR_IPV4] = _get_ipv4_connection_settings(interface.ipv4setting)
 
-    conn[CONF_ATTR_IPV6] = _get_ipv6_connection_settings(
-        interface.ipv6setting, network_manager.version >= "1.40.0"
-    )
+    if not (
+        interface.ipv6setting
+        and interface.ipv6setting.method == InterfaceMethod.UNSUPPORTED
+    ):
+        conn[CONF_ATTR_IPV6] = _get_ipv6_connection_settings(
+            interface.ipv6setting, network_manager.version >= "1.40.0"
+        )
 
     if interface.type == InterfaceType.ETHERNET:
         conn[CONF_ATTR_802_ETHERNET] = {
