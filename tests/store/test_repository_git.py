@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import configparser
+import os
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
 
-from git import GitCommandError, InvalidGitRepositoryError, NoSuchPathError
+from git import GitCommandError, InvalidGitRepositoryError, NoSuchPathError, Repo
 import pytest
 
 from supervisor.coresys import CoreSys
@@ -187,7 +188,7 @@ async def test_git_pull_checks_remote_with_repository_config(
     origin.url = REPO_URL
     mock_repo.remotes.__iter__.return_value = [origin]
     mock_repo.active_branch.name = "main"
-    mock_repo.commit.side_effect = {
+    mock_repo.git.rev_parse.side_effect = {
         "main": "abcdef0",
         "origin/main": remote_commit,
     }.__getitem__
@@ -201,7 +202,7 @@ async def test_git_pull_checks_remote_with_repository_config(
         assert await repo.pull.__wrapped__(repo) is changed
 
     mock_repo.git.ls_remote.assert_called_once_with("--heads", REPO_URL)
-    origin.fetch.assert_called_once_with(**{"update-shallow": True, "depth": 1})
+    mock_repo.git.fetch.assert_called_once_with("origin", update_shallow=True, depth=1)
     reset_call = call("origin/main", hard=True)
     assert mock_repo.git.reset.call_args_list == [reset_call] * int(changed)
 
@@ -224,7 +225,7 @@ async def test_git_pull_remote_check_failure(coresys: CoreSys, tmp_path: Path):
 
     assert raised.value.__cause__ is error
     mock_repo.git.ls_remote.assert_called_once_with("--heads", REPO_URL)
-    mock_repo.remotes.origin.fetch.assert_not_called()
+    mock_repo.git.fetch.assert_not_called()
     mock_repo.git.reset.assert_not_called()
     mock_repo.git.submodule.assert_not_called()
     mock_repo.git.clean.assert_not_called()
@@ -247,6 +248,9 @@ async def test_git_pull_missing_origin_remote(coresys: CoreSys, tmp_path: Path):
     mock_repo = MagicMock()
     mock_repo.remotes = []  # Empty remotes list - no 'origin'
     mock_repo.active_branch.name = "main"
+    mock_repo.git.fetch.side_effect = GitCommandError(
+        "fetch", 128, stderr="'origin' does not appear to be a git repository"
+    )
     repo.repo = mock_repo
 
     with patch("git.Git") as mock_git:
@@ -262,3 +266,55 @@ async def test_git_pull_missing_origin_remote(coresys: CoreSys, tmp_path: Path):
     # Verify reset suggestion was created
     assert len(coresys.resolution.suggestions) == 1
     assert coresys.resolution.suggestions[0].type == SuggestionType.EXECUTE_RESET
+
+
+def _commit_version(repo: Repo, version: str) -> None:
+    """Commit config.yaml with the given version through the git CLI."""
+    (Path(repo.working_dir) / "config.yaml").write_text(f"version: {version}\n")
+    repo.git.add("config.yaml")
+    repo.git.commit("-m", f"Release {version}")
+
+
+@pytest.mark.parametrize(
+    ("new_versions", "expected_version", "changed"),
+    [
+        pytest.param([], "1.0.0", False, id="unchanged"),
+        pytest.param(["1.0.1"], "1.0.1", True, id="changed"),
+    ],
+)
+async def test_git_pull_sha256_repository(
+    coresys: CoreSys,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    new_versions: list[str],
+    expected_version: str,
+    changed: bool,
+):
+    """Test pull updates a repository using SHA-256 object names."""
+    # Keep the developer's git config (e.g. commit signing) out of the test
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Test")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "test@example.com")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "Test")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "test@example.com")
+
+    upstream = Repo.init(
+        tmp_path / "upstream", object_format="sha256", initial_branch="main"
+    )
+    _commit_version(upstream, "1.0.0")
+    assert len(upstream.git.rev_parse("HEAD")) == 64
+
+    # file:// keeps the clone shallow, git ignores --depth for local paths
+    clone_path = tmp_path / "clone"
+    repo = GitRepo(coresys, clone_path, f"file://{upstream.working_dir}")
+    await repo.clone.__wrapped__(repo)
+
+    for version in new_versions:
+        _commit_version(upstream, version)
+
+    assert await repo.pull.__wrapped__(repo) is changed
+
+    assert (clone_path / "config.yaml").read_text() == f"version: {expected_version}\n"
+    assert repo.repo.git.rev_parse("HEAD") == upstream.git.rev_parse("HEAD")
+    assert not coresys.resolution.issues
