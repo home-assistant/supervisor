@@ -1119,3 +1119,32 @@ async def test_api_network_update_config_v2_takes_over_unmanaged_profile(
     assert result["data"]["interface"]["config"]["ipv4"]["method"] == "auto"
 
     await coresys.block_till_done()
+
+
+async def test_api_network_update_config_v2_static_ipv6_addr_gen_mode_round_trip(
+    api_client_v2: TestClient,
+    coresys: CoreSys,
+):
+    """Test addr_gen_mode and ip6_privacy of a static IPv6 config are kept."""
+    resp = await api_client_v2.get(f"/v2/network/interfaces/{TEST_INTERFACE_ETH_NAME}")
+    result = await resp.json()
+    config = result["data"]["config"]
+    config["ipv6"] = {
+        "method": "static",
+        "addresses": ["2001:db8::5/64"],
+        "gateway": None,
+        "route_metric": None,
+        "nameservers": [],
+        "addr_gen_mode": "eui64",
+        "ip6_privacy": "enabled",
+    }
+
+    resp = await api_client_v2.put(
+        f"/v2/network/interfaces/{TEST_INTERFACE_ETH_NAME}/config", json=config
+    )
+    assert resp.status == 200, await resp.text()
+    result = await resp.json()
+
+    assert result["data"]["interface"]["config"]["ipv6"] == config["ipv6"]
+
+    await coresys.block_till_done()

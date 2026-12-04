@@ -1,6 +1,7 @@
 """Test settings generation from interface."""
 
 from dataclasses import replace
+from ipaddress import IPv6Interface
 from unittest.mock import PropertyMock, patch
 
 import pytest
@@ -17,6 +18,8 @@ from supervisor.host.configuration import (
 )
 from supervisor.host.const import (
     AuthMethod,
+    InterfaceAddrGenMode,
+    InterfaceIp6Privacy,
     InterfaceMethod,
     InterfaceType,
     MulticastDnsMode,
@@ -362,3 +365,43 @@ async def test_generate_unsupported_method_leaves_section_untouched(
 
     assert unsupported not in connection_payload
     assert connection_payload[kept]["method"].value == "auto"
+
+
+@pytest.mark.parametrize(
+    ("method", "addresses", "nm_method"),
+    [
+        pytest.param(InterfaceMethod.AUTO, [], "auto", id="auto"),
+        pytest.param(
+            InterfaceMethod.STATIC,
+            [IPv6Interface("2001:db8::5/64")],
+            "manual",
+            id="static",
+        ),
+        pytest.param(InterfaceMethod.DISABLED, [], "link-local", id="disabled"),
+    ],
+)
+async def test_generate_ipv6_addr_gen_mode_and_privacy(
+    network_manager: NetworkManager,
+    method: InterfaceMethod,
+    addresses: list[IPv6Interface],
+    nm_method: str,
+):
+    """Test addr-gen-mode and ip6-privacy are written for every IPv6 method."""
+    interface = Interface.from_dbus_interface(
+        network_manager.get(TEST_INTERFACE_ETH_NAME)
+    )
+    interface.ipv6setting = Ip6Setting(
+        method=method,
+        address=addresses,
+        gateway=None,
+        route_metric=None,
+        nameservers=[],
+        addr_gen_mode=InterfaceAddrGenMode.EUI64,
+        ip6_privacy=InterfaceIp6Privacy.ENABLED,
+    )
+
+    connection_payload = get_connection_from_interface(interface, network_manager)
+
+    assert connection_payload["ipv6"]["method"].value == nm_method
+    assert connection_payload["ipv6"]["addr-gen-mode"].value == 0
+    assert connection_payload["ipv6"]["ip6-privacy"].value == 2

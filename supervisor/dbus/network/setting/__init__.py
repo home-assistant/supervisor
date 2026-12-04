@@ -364,6 +364,7 @@ class NetworkSetting(DBusInterface):
                 self._vlan = VlanProperties(
                     id=data[CONF_ATTR_VLAN][CONF_ATTR_VLAN_ID],
                     parent=data[CONF_ATTR_VLAN].get(CONF_ATTR_VLAN_PARENT),
+                    flags=data[CONF_ATTR_VLAN].get(CONF_ATTR_VLAN_FLAGS),
                 )
             else:
                 _LOGGER.warning(

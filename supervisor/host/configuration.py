@@ -1,6 +1,6 @@
 """Network objects for host manager."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from ipaddress import IPv4Address, IPv4Interface, IPv6Address, IPv6Interface
 import logging
 import socket
@@ -13,6 +13,7 @@ from ..dbus.const import (
     InterfaceIp6Privacy as NMInterfaceIp6Privacy,
     InterfaceMethod as NMInterfaceMethod,
     MulticastDnsValue,
+    VlanFlags,
 )
 from ..dbus.network.connection import NetworkConnection
 from ..dbus.network.interface import NetworkInterface
@@ -129,6 +130,8 @@ class Interface:
     vlan: VlanConfig | None
     mdns: MulticastDnsMode | None
     llmnr: MulticastDnsMode | None
+    # Stored settings outside the model whose value Supervisor would overwrite
+    unsupported_settings: list[str] = field(default_factory=list)
 
     def equals_dbus_interface(self, inet: NetworkInterface) -> bool:
         """Return true if this represents the dbus interface."""
@@ -281,6 +284,7 @@ class Interface:
             vlan=Interface._map_nm_vlan(inet),
             mdns=Interface._map_nm_multicast_dns(mdns),
             llmnr=Interface._map_nm_multicast_dns(llmnr),
+            unsupported_settings=Interface._map_nm_unsupported_settings(inet, settings),
         )
 
     @property
@@ -290,6 +294,9 @@ class Interface:
         Settings Supervisor doesn't write (e.g. extra routes) don't affect this,
         a value Supervisor can't write in a field it does write does.
         """
+        if self.unsupported_settings:
+            return False
+
         if self.wifi and self.wifi.auth == AuthMethod.UNSUPPORTED:
             return False
 
@@ -314,9 +321,12 @@ class Interface:
                 return InterfaceMethod.AUTO
             case NMInterfaceMethod.MANUAL:
                 return InterfaceMethod.STATIC
-            case NMInterfaceMethod.DISABLED | None:
+            case None:
                 return InterfaceMethod.DISABLED
-            # Supervisor writes disabled IPv6 as link-local
+            # Supervisor writes disabled IPv6 as link-local, which keeps
+            # link-local addressing that NM's own disabled turns off
+            case NMInterfaceMethod.DISABLED if not ipv6:
+                return InterfaceMethod.DISABLED
             case NMInterfaceMethod.LINK_LOCAL if ipv6:
                 return InterfaceMethod.DISABLED
             case _:
@@ -402,7 +412,8 @@ class Interface:
         psk = None
         if settings.wireless_security:
             match settings.wireless_security.key_mgmt:
-                case "none":
+                # Supervisor writes WEP with open system authentication only
+                case "none" if settings.wireless_security.auth_alg in (None, "open"):
                     auth = AuthMethod.WEP
                 case "wpa-psk":
                     auth = AuthMethod.WPA_PSK
@@ -446,6 +457,37 @@ class Interface:
             signal=signal,
             active_ssid=active_ssid,
         )
+
+    @staticmethod
+    def _map_nm_unsupported_settings(
+        inet: NetworkInterface, settings: NetworkSetting | None
+    ) -> list[str]:
+        """Return stored settings Supervisor writes but can't represent the value of."""
+        if not settings:
+            return []
+
+        unsupported: list[str] = []
+        if (
+            inet.type == DeviceType.ETHERNET
+            and settings.ethernet
+            and settings.ethernet.assigned_mac not in (None, "preserve")
+        ):
+            unsupported.append("802-3-ethernet.assigned-mac-address")
+
+        if inet.type == DeviceType.WIRELESS and settings.wireless:
+            if settings.wireless.assigned_mac not in (None, "preserve"):
+                unsupported.append("802-11-wireless.assigned-mac-address")
+            if settings.wireless.powersave not in (None, 0):
+                unsupported.append("802-11-wireless.powersave")
+
+        if (
+            inet.type == DeviceType.VLAN
+            and settings.vlan
+            and settings.vlan.flags not in (None, VlanFlags.REORDER_HEADERS)
+        ):
+            unsupported.append("vlan.flags")
+
+        return unsupported
 
     @staticmethod
     def _map_nm_vlan(inet: NetworkInterface) -> VlanConfig | None:
