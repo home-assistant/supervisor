@@ -7,13 +7,7 @@ import os
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
 
-from git import (
-    BadName,
-    GitCommandError,
-    InvalidGitRepositoryError,
-    NoSuchPathError,
-    Repo,
-)
+from git import GitCommandError, InvalidGitRepositoryError, NoSuchPathError, Repo
 import pytest
 
 from supervisor.coresys import CoreSys
@@ -194,7 +188,7 @@ async def test_git_pull_checks_remote_with_repository_config(
     origin.url = REPO_URL
     mock_repo.remotes.__iter__.return_value = [origin]
     mock_repo.active_branch.name = "main"
-    mock_repo.commit.side_effect = {
+    mock_repo.git.rev_parse.side_effect = {
         "main": "abcdef0",
         "origin/main": remote_commit,
     }.__getitem__
@@ -208,7 +202,7 @@ async def test_git_pull_checks_remote_with_repository_config(
         assert await repo.pull.__wrapped__(repo) is changed
 
     mock_repo.git.ls_remote.assert_called_once_with("--heads", REPO_URL)
-    origin.fetch.assert_called_once_with(**{"update-shallow": True, "depth": 1})
+    mock_repo.git.fetch.assert_called_once_with("origin", update_shallow=True, depth=1)
     reset_call = call("origin/main", hard=True)
     assert mock_repo.git.reset.call_args_list == [reset_call] * int(changed)
 
@@ -231,7 +225,7 @@ async def test_git_pull_remote_check_failure(coresys: CoreSys, tmp_path: Path):
 
     assert raised.value.__cause__ is error
     mock_repo.git.ls_remote.assert_called_once_with("--heads", REPO_URL)
-    mock_repo.remotes.origin.fetch.assert_not_called()
+    mock_repo.git.fetch.assert_not_called()
     mock_repo.git.reset.assert_not_called()
     mock_repo.git.submodule.assert_not_called()
     mock_repo.git.clean.assert_not_called()
@@ -254,6 +248,9 @@ async def test_git_pull_missing_origin_remote(coresys: CoreSys, tmp_path: Path):
     mock_repo = MagicMock()
     mock_repo.remotes = []  # Empty remotes list - no 'origin'
     mock_repo.active_branch.name = "main"
+    mock_repo.git.fetch.side_effect = GitCommandError(
+        "fetch", 128, stderr="'origin' does not appear to be a git repository"
+    )
     repo.repo = mock_repo
 
     with patch("git.Git") as mock_git:
@@ -321,20 +318,3 @@ async def test_git_pull_sha256_repository(
     assert (clone_path / "config.yaml").read_text() == f"version: {expected_version}\n"
     assert repo.repo.git.rev_parse("HEAD") == upstream.git.rev_parse("HEAD")
     assert not coresys.resolution.issues
-
-
-async def test_git_pull_object_database_error(coresys: CoreSys, tmp_path: Path):
-    """Test an object GitPython can't read during pull creates a reset suggestion."""
-    repo = GitRepo(coresys, tmp_path, REPO_URL)
-    mock_repo = MagicMock()
-    mock_repo.remotes.origin.fetch.side_effect = BadName("main")
-    repo.repo = mock_repo
-
-    with pytest.raises(StoreGitError):
-        await repo.pull.__wrapped__(repo)
-
-    assert len(coresys.resolution.issues) == 1
-    assert coresys.resolution.issues[0].type == IssueType.CORRUPT_REPOSITORY
-    assert coresys.resolution.issues[0].context == ContextType.STORE
-    assert len(coresys.resolution.suggestions) == 1
-    assert coresys.resolution.suggestions[0].type == SuggestionType.EXECUTE_RESET
