@@ -263,11 +263,20 @@ def get_connection_from_interface(
         else:
             conn[CONF_ATTR_CONNECTION]["interface-name"] = Variant("s", interface.name)
 
-    conn[CONF_ATTR_IPV4] = _get_ipv4_connection_settings(interface.ipv4setting)
+    # Omitting a section leaves the stored one untouched on update
+    if not (
+        interface.ipv4setting
+        and interface.ipv4setting.method == InterfaceMethod.UNSUPPORTED
+    ):
+        conn[CONF_ATTR_IPV4] = _get_ipv4_connection_settings(interface.ipv4setting)
 
-    conn[CONF_ATTR_IPV6] = _get_ipv6_connection_settings(
-        interface.ipv6setting, network_manager.version >= "1.40.0"
-    )
+    if not (
+        interface.ipv6setting
+        and interface.ipv6setting.method == InterfaceMethod.UNSUPPORTED
+    ):
+        conn[CONF_ATTR_IPV6] = _get_ipv6_connection_settings(
+            interface.ipv6setting, network_manager.version >= "1.40.0"
+        )
 
     if interface.type == InterfaceType.ETHERNET:
         conn[CONF_ATTR_802_ETHERNET] = {

@@ -1,5 +1,6 @@
 """Test host configuration interface."""
 
+from ipaddress import IPv4Address, IPv4Interface, IPv6Interface
 from unittest.mock import Mock
 
 from dbus_fast import Variant
@@ -8,8 +9,14 @@ import pytest
 from supervisor.coresys import CoreSys
 from supervisor.dbus.const import DeviceType
 from supervisor.dbus.network.configuration import WirelessProperties
-from supervisor.host.configuration import Interface, VlanConfig, WifiConfig
-from supervisor.host.const import AuthMethod, InterfaceType, WifiMode
+from supervisor.host.configuration import (
+    Interface,
+    Ip6Setting,
+    IpSetting,
+    VlanConfig,
+    WifiConfig,
+)
+from supervisor.host.const import AuthMethod, InterfaceMethod, InterfaceType, WifiMode
 
 from tests.dbus_service_mocks.base import DBusServiceMock
 from tests.dbus_service_mocks.network_connection_settings import (
@@ -575,3 +582,147 @@ def test_map_nm_wifi_no_wireless_mode():
 
     assert result is not None
     assert result.mode == WifiMode.INFRASTRUCTURE  # Default mode
+
+
+@pytest.mark.parametrize(
+    ("nm_method", "ipv6", "expected"),
+    [
+        pytest.param("auto", False, InterfaceMethod.AUTO, id="ipv4_auto"),
+        pytest.param("manual", False, InterfaceMethod.STATIC, id="ipv4_manual"),
+        pytest.param("disabled", False, InterfaceMethod.DISABLED, id="ipv4_disabled"),
+        pytest.param(None, False, InterfaceMethod.DISABLED, id="ipv4_missing"),
+        pytest.param(
+            "link-local", False, InterfaceMethod.UNSUPPORTED, id="ipv4_link_local"
+        ),
+        pytest.param("shared", False, InterfaceMethod.UNSUPPORTED, id="ipv4_shared"),
+        pytest.param("auto", True, InterfaceMethod.AUTO, id="ipv6_auto"),
+        pytest.param("manual", True, InterfaceMethod.STATIC, id="ipv6_manual"),
+        pytest.param(
+            "link-local", True, InterfaceMethod.DISABLED, id="ipv6_link_local"
+        ),
+        pytest.param("disabled", True, InterfaceMethod.DISABLED, id="ipv6_disabled"),
+        pytest.param("dhcp", True, InterfaceMethod.UNSUPPORTED, id="ipv6_dhcp"),
+        pytest.param("ignore", True, InterfaceMethod.UNSUPPORTED, id="ipv6_ignore"),
+        pytest.param("shared", True, InterfaceMethod.UNSUPPORTED, id="ipv6_shared"),
+    ],
+)
+def test_map_nm_method(nm_method: str | None, ipv6: bool, expected: InterfaceMethod):
+    """Test mapping NetworkManager IP methods per address family."""
+    assert Interface._map_nm_method(nm_method, ipv6=ipv6) == expected
+
+
+def _managed_test_interface(
+    *,
+    ipv4setting: IpSetting | None = None,
+    ipv6setting: Ip6Setting | None = None,
+    wifi: WifiConfig | None = None,
+) -> Interface:
+    """Return an interface with an auto config unless overridden."""
+    return Interface(
+        name="wlan0",
+        mac="AA:BB:CC:DD:EE:FF",
+        path="platform-ff3f0000.wifi",
+        enabled=True,
+        connected=True,
+        primary=False,
+        type=InterfaceType.WIRELESS,
+        ipv4=None,
+        ipv4setting=ipv4setting or IpSetting(InterfaceMethod.AUTO, [], None, None, []),
+        ipv6=None,
+        ipv6setting=ipv6setting or Ip6Setting(InterfaceMethod.AUTO, [], None, None, []),
+        wifi=wifi,
+        vlan=None,
+        mdns=None,
+        llmnr=None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("interface", "expected"),
+    [
+        pytest.param(_managed_test_interface(), True, id="auto"),
+        pytest.param(
+            _managed_test_interface(
+                ipv4setting=IpSetting(
+                    InterfaceMethod.STATIC,
+                    [IPv4Interface("192.168.2.148/24")],
+                    IPv4Address("192.168.2.1"),
+                    None,
+                    [],
+                )
+            ),
+            True,
+            id="static",
+        ),
+        pytest.param(
+            _managed_test_interface(
+                wifi=WifiConfig(
+                    WifiMode.INFRASTRUCTURE, b"Test", AuthMethod.WPA_PSK, None, None
+                )
+            ),
+            True,
+            id="wpa_psk",
+        ),
+        pytest.param(
+            _managed_test_interface(
+                ipv4setting=IpSetting(InterfaceMethod.UNSUPPORTED, [], None, None, [])
+            ),
+            False,
+            id="ipv4_unsupported_method",
+        ),
+        pytest.param(
+            _managed_test_interface(
+                ipv6setting=Ip6Setting(InterfaceMethod.UNSUPPORTED, [], None, None, [])
+            ),
+            False,
+            id="ipv6_unsupported_method",
+        ),
+        pytest.param(
+            _managed_test_interface(
+                wifi=WifiConfig(
+                    WifiMode.INFRASTRUCTURE, b"Test", AuthMethod.UNSUPPORTED, None, None
+                )
+            ),
+            False,
+            id="wifi_unsupported_auth",
+        ),
+        pytest.param(
+            _managed_test_interface(
+                ipv4setting=IpSetting(
+                    InterfaceMethod.AUTO,
+                    [IPv4Interface("10.0.0.5/24")],
+                    None,
+                    None,
+                    [],
+                )
+            ),
+            False,
+            id="ipv4_auto_with_address",
+        ),
+        pytest.param(
+            _managed_test_interface(
+                ipv4setting=IpSetting(
+                    InterfaceMethod.AUTO, [], IPv4Address("192.168.2.1"), None, []
+                )
+            ),
+            False,
+            id="ipv4_auto_with_gateway",
+        ),
+        pytest.param(
+            _managed_test_interface(
+                ipv6setting=Ip6Setting(
+                    InterfaceMethod.DISABLED,
+                    [IPv6Interface("fd00::5/64")],
+                    None,
+                    None,
+                    [],
+                )
+            ),
+            False,
+            id="ipv6_disabled_with_address",
+        ),
+    ],
+)
+def test_supervisor_managed(interface: Interface, expected: bool):
+    """Test a profile is only Supervisor managed if it can be written back."""
+    assert interface.supervisor_managed is expected

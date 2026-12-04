@@ -1,6 +1,9 @@
 """Test settings generation from interface."""
 
+from dataclasses import replace
 from unittest.mock import PropertyMock, patch
+
+import pytest
 
 from supervisor.dbus.network import NetworkManager
 from supervisor.dbus.network.interface import NetworkInterface
@@ -330,3 +333,32 @@ async def test_generate_from_wireless_unsupported_auth_leaves_security_untouched
         )
         assert "802-11-wireless-security" not in connection_payload
         assert "security" not in connection_payload["802-11-wireless"]
+
+
+@pytest.mark.parametrize(
+    ("unsupported", "kept"),
+    [
+        pytest.param("ipv4", "ipv6", id="ipv4"),
+        pytest.param("ipv6", "ipv4", id="ipv6"),
+    ],
+)
+async def test_generate_unsupported_method_leaves_section_untouched(
+    network_manager: NetworkManager, unsupported: str, kept: str
+):
+    """Test an unsupported method's section is omitted, so updates keep it."""
+    interface = Interface.from_dbus_interface(
+        network_manager.get(TEST_INTERFACE_ETH_NAME)
+    )
+    setting_attr = f"{unsupported}setting"
+    setattr(
+        interface,
+        setting_attr,
+        replace(getattr(interface, setting_attr), method=InterfaceMethod.UNSUPPORTED),
+    )
+
+    connection_payload = get_connection_from_interface(
+        interface, network_manager, for_update=True
+    )
+
+    assert unsupported not in connection_payload
+    assert connection_payload[kept]["method"].value == "auto"

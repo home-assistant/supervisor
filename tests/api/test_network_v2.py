@@ -78,6 +78,7 @@ async def test_api_network_interface_info_v2(api_client_v2: TestClient):
     assert state["ipv6"]["addresses"][0] == "2a03:169:3df5:0:6be9:2588:b26a:a679/64"
     assert state["ipv6"]["gateway"] == "fe80::da58:d7ff:fe00:9c69"
 
+    assert data["supervisor_managed"] is True
     config = data["config"]
     assert config is not None
     assert config["enabled"] is True
@@ -103,19 +104,18 @@ async def test_api_network_interface_info_v2_config_null(
     resp = await api_client_v2.get(f"/v2/network/interfaces/{TEST_INTERFACE_WLAN_NAME}")
     result = await resp.json()
     assert result["data"]["config"] is None
+    # Supervisor can create a profile
+    assert result["data"]["supervisor_managed"] is True
 
 
 async def test_api_network_interface_info_v2_unsupported_auth(
     api_client_v2: TestClient,
     coresys: CoreSys,
 ):
-    """Test unsupported auth is reported, not hidden, in both state and config.
+    """Test a profile with an unsupported auth method is not Supervisor managed.
 
-    Regression test for a bug caught in review: a stored profile whose auth
-    method Supervisor doesn't understand (wpa-eap, owe, ...) used
-    to make `interface.wifi` (and therefore both `state.wifi` and
-    `config.wifi`) `null` entirely - hiding the observed signal/SSID of an
-    active connection along with the (partially understood) config.
+    Its observed state stays visible, but there is no config, since it
+    couldn't be written back.
     """
     resolved = await coresys.host.network.get_with_config(TEST_INTERFACE_WLAN_NAME)
     resolved.interface.wifi = WifiConfig(
@@ -142,10 +142,8 @@ async def test_api_network_interface_info_v2_unsupported_auth(
         "ssid": "EnterpriseNetwork",
         "signal": 80,
     }
-    config_wifi = result["data"]["config"]["wifi"]
-    assert config_wifi["auth"] == "unsupported"
-    assert config_wifi["ssid"] == "EnterpriseNetwork"
-    assert config_wifi["psk_set"] is False
+    assert result["data"]["supervisor_managed"] is False
+    assert result["data"]["config"] is None
 
 
 @pytest.mark.parametrize(
@@ -192,19 +190,11 @@ async def test_api_network_interface_info_v2_wifi_auth(
     }
 
 
-async def test_api_network_update_config_v2_unsupported_auth_wifi_null_round_trip(
+async def test_api_network_update_config_v2_unsupported_auth_requires_wifi(
     api_client_v2: TestClient,
     coresys: CoreSys,
 ):
-    """Test PUTting `wifi: null` for an unsupported-auth profile round-trips (R1/R4).
-
-    The only way through for a client that just wants to change unrelated
-    settings (e.g. `mdns`) on such an interface: it can't echo back
-    `config.wifi` verbatim (auth `unsupported` is refused on write, see
-    `_validate_wifi_config_v2`), but explicitly omitting `wifi` must be
-    accepted and must leave the existing (not understood) security section
-    untouched rather than forcing a supported auth method to be supplied.
-    """
+    """Test taking over an unsupported-auth profile requires a wifi config."""
     resolved = await coresys.host.network.get_with_config(TEST_INTERFACE_WLAN_NAME)
     resolved.interface.wifi = WifiConfig(
         mode=WifiMode.INFRASTRUCTURE,
@@ -232,7 +222,9 @@ async def test_api_network_update_config_v2_unsupported_auth_wifi_null_round_tri
         resp = await api_client_v2.put(
             f"/v2/network/interfaces/{TEST_INTERFACE_WLAN_NAME}/config", json=config
         )
-    assert resp.status == 200, await resp.text()
+    assert resp.status == 400
+    result = await resp.json()
+    assert "requires a wifi configuration" in result["message"]
 
 
 async def test_api_network_update_config_v2_unsupported_auth_rejected(
@@ -314,6 +306,10 @@ async def test_api_network_update_config_v2_round_trip(api_client_v2: TestClient
         (
             {"method": "auto", "addresses": ["192.168.2.148/24"]},
             "addresses and gateway are only supported when method is static",
+        ),
+        (
+            {"method": "unsupported"},
+            "method unsupported is read-only and cannot be set",
         ),
     ],
 )
@@ -1063,3 +1059,63 @@ def _wifi_config_body(ssid: str) -> dict[str, Any]:
         "llmnr": "default",
         "wifi": {"mode": "infrastructure", "ssid": ssid, "auth": "open"},
     }
+
+
+async def test_api_network_interface_info_v2_unsupported_method(
+    api_client_v2: TestClient,
+    coresys: CoreSys,
+    connection_settings_service: ConnectionSettingsService,
+):
+    """Test a profile with a method Supervisor can't write is not Supervisor managed."""
+    connection_settings_service.settings["ipv4"]["method"] = Variant("s", "shared")
+    await coresys.dbus.network.get(TEST_INTERFACE_ETH_NAME).settings.reload()
+
+    resp = await api_client_v2.get(f"/v2/network/interfaces/{TEST_INTERFACE_ETH_NAME}")
+    result = await resp.json()
+
+    assert result["data"]["supervisor_managed"] is False
+    assert result["data"]["config"] is None
+    assert result["data"]["state"]["ipv4"]["addresses"][-1] == "192.168.2.148/24"
+
+
+async def test_api_network_update_config_v2_takes_over_unmanaged_profile(
+    api_client_v2: TestClient,
+    coresys: CoreSys,
+    connection_settings_service: ConnectionSettingsService,
+):
+    """Test a full config PUT takes over a profile that isn't Supervisor managed."""
+    connection_settings_service.settings["ipv4"]["method"] = Variant("s", "shared")
+    await coresys.dbus.network.get(TEST_INTERFACE_ETH_NAME).settings.reload()
+    connection_settings_service.Update.calls.clear()
+
+    config = {
+        "enabled": True,
+        "ipv4": {"method": "auto"},
+        "ipv6": {"method": "auto"},
+        "mdns": "default",
+        "llmnr": "default",
+    }
+    resp = await api_client_v2.put(
+        f"/v2/network/interfaces/{TEST_INTERFACE_ETH_NAME}/config", json=config
+    )
+    assert resp.status == 200, await resp.text()
+    result = await resp.json()
+
+    assert len(connection_settings_service.Update.calls) == 1
+    settings = connection_settings_service.Update.calls[0][0]
+    assert settings["ipv4"]["method"] == Variant("s", "auto")
+    # Settings Supervisor doesn't write are kept
+    assert settings["ipv4"]["route-data"] == Variant(
+        "aa{sv}",
+        [
+            {
+                "dest": Variant("s", "192.168.122.0"),
+                "prefix": Variant("u", 24),
+                "next-hop": Variant("s", "10.10.10.1"),
+            }
+        ],
+    )
+    assert result["data"]["interface"]["supervisor_managed"] is True
+    assert result["data"]["interface"]["config"]["ipv4"]["method"] == "auto"
+
+    await coresys.block_till_done()

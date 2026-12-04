@@ -205,7 +205,7 @@ class Interface:
 
         if settings and settings.ipv6:
             ipv6_setting = Ip6Setting(
-                method=Interface._map_nm_method(settings.ipv6.method),
+                method=Interface._map_nm_method(settings.ipv6.method, ipv6=True),
                 addr_gen_mode=Interface._map_nm_addr_gen_mode(
                     settings.ipv6.addr_gen_mode
                 ),
@@ -283,16 +283,44 @@ class Interface:
             llmnr=Interface._map_nm_multicast_dns(llmnr),
         )
 
+    @property
+    def supervisor_managed(self) -> bool:
+        """Return true if Supervisor can write back what it reads from the profile.
+
+        Settings Supervisor doesn't write (e.g. extra routes) don't affect this,
+        a value Supervisor can't write in a field it does write does.
+        """
+        if self.wifi and self.wifi.auth == AuthMethod.UNSUPPORTED:
+            return False
+
+        for setting in (self.ipv4setting, self.ipv6setting):
+            if not setting:
+                continue
+            if setting.method == InterfaceMethod.UNSUPPORTED:
+                return False
+            # Only written for static, other methods clear them
+            if setting.method != InterfaceMethod.STATIC and (
+                setting.address or setting.gateway
+            ):
+                return False
+
+        return True
+
     @staticmethod
-    def _map_nm_method(method: str | None) -> InterfaceMethod:
+    def _map_nm_method(method: str | None, *, ipv6: bool = False) -> InterfaceMethod:
         """Map IP interface method."""
         match method:
-            case NMInterfaceMethod.AUTO.value:
+            case NMInterfaceMethod.AUTO:
                 return InterfaceMethod.AUTO
             case NMInterfaceMethod.MANUAL:
                 return InterfaceMethod.STATIC
-            case _:
+            case NMInterfaceMethod.DISABLED | None:
                 return InterfaceMethod.DISABLED
+            # Supervisor writes disabled IPv6 as link-local
+            case NMInterfaceMethod.LINK_LOCAL if ipv6:
+                return InterfaceMethod.DISABLED
+            case _:
+                return InterfaceMethod.UNSUPPORTED
 
     @staticmethod
     def _map_nm_addr_gen_mode(addr_gen_mode: int | None) -> InterfaceAddrGenMode:
