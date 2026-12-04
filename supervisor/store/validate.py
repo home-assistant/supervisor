@@ -35,7 +35,7 @@ def validate_repository(repository: str) -> str:
     return repository
 
 
-repositories = vol.All([validate_repository], vol.Unique())
+repositories = vol.All([vol.All(str, validate_repository)], vol.Unique())
 
 DEFAULT_REPOSITORIES = {repo.value for repo in BuiltinRepository}
 
