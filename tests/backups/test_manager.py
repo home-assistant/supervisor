@@ -3,8 +3,11 @@
 import asyncio
 import errno
 from functools import partial
+import io
+import json
 from pathlib import Path
 from shutil import copy, rmtree
+import tarfile
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -2943,6 +2946,90 @@ async def test_import_backup_already_imported_additional_location(coresys: CoreS
     )
     assert (mount_dir / "cloud.tar").exists()
     assert not (mount_dir / "7fed74c8.tar").exists()
+
+
+def _copy_with_metadata(src: Path, dst: Path, **changes: Any) -> Path:
+    """Copy a backup tar file, changing fields of its metadata."""
+    with tarfile.open(src, "r:") as src_tar, tarfile.open(dst, "w:") as dst_tar:
+        for member in src_tar.getmembers():
+            fileobj = src_tar.extractfile(member)
+            if member.name == "./backup.json":
+                data = json.loads(fileobj.read()) | changes
+                raw = json.dumps(data).encode()
+                member.size = len(raw)
+                fileobj = io.BytesIO(raw)
+            dst_tar.addfile(member, fileobj)
+    return dst
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data", "path_extern")
+async def test_import_backup_already_imported_conflicting_metadata(coresys: CoreSys):
+    """Test importing a backup with the same slug and filename but other metadata."""
+    existing_file = Path(
+        copy(
+            get_fixture_path("backup_example.tar"),
+            coresys.config.path_backup / "7fed74c8.tar",
+        )
+    )
+    existing_content = existing_file.read_bytes()
+    await coresys.backups.reload()
+    existing = coresys.backups.get("7fed74c8")
+    existing_locations = dict(existing.all_locations)
+
+    tar_file = _copy_with_metadata(
+        get_fixture_path("backup_example.tar"),
+        coresys.config.path_tmp / "upload.tar",
+        name="Other",
+    )
+
+    with pytest.raises(BackupInvalidError, match="different value for field name"):
+        await coresys.backups.import_backup(
+            tar_file, additional_locations=[LOCATION_CLOUD_BACKUP]
+        )
+
+    assert coresys.backups.get("7fed74c8") is existing
+    assert existing.name == "Example"
+    assert existing.all_locations == existing_locations
+    assert existing_file.read_bytes() == existing_content
+    assert not list(coresys.config.path_core_backup.iterdir())
+    assert tar_file.exists()
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data", "path_extern")
+async def test_import_backup_already_imported_different_protection(
+    coresys: CoreSys,
+):
+    """Test re-importing a backup that differs only in protection keeps the existing one."""
+    existing_file = Path(
+        copy(
+            get_fixture_path("backup_example.tar"),
+            coresys.config.path_backup / "7fed74c8.tar",
+        )
+    )
+    await coresys.backups.reload()
+    existing = coresys.backups.get("7fed74c8")
+    local_location = existing.all_locations[None]
+
+    tar_file = _copy_with_metadata(
+        get_fixture_path("backup_example.tar"),
+        coresys.config.path_tmp / "upload.tar",
+        protected=True,
+    )
+
+    backup = await coresys.backups.import_backup(
+        tar_file, additional_locations=[LOCATION_CLOUD_BACKUP]
+    )
+
+    # The existing file is kept and copied, so its metadata describes the copy
+    assert backup is existing
+    cloud_file = coresys.config.path_core_backup / "7fed74c8.tar"
+    assert cloud_file.read_bytes() == existing_file.read_bytes()
+    assert existing.all_locations[LOCATION_CLOUD_BACKUP] == BackupLocation(
+        path=cloud_file,
+        protected=local_location.protected,
+        size_bytes=local_location.size_bytes,
+    )
+    assert local_location.protected is False
 
 
 @pytest.mark.parametrize("same_mount", [True, False])

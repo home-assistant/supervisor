@@ -540,6 +540,13 @@ class BackupManager(FileConfiguration, JobGroup):
                     f"Cannot import backup to {tar_file.as_posix()}, file already exists!",
                     _LOGGER.error,
                 ) from None
+            # Same slug and file name don't make it the same backup
+            if (field := existing.conflicting_metadata_field(backup)) is not None:
+                raise BackupInvalidError(
+                    f"Cannot import backup {backup.slug}, {tar_file.as_posix()} already "
+                    f"exists with a different value for field {field}!",
+                    _LOGGER.error,
+                ) from None
             _LOGGER.info("Backup %s already exists at %s", backup.slug, tar_file)
             if additional_locations:
                 await self._copy_to_additional_locations(
