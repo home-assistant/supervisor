@@ -14,7 +14,11 @@ from supervisor.exceptions import (
     GithubContainerRegistryRateLimitExceeded,
     SupervisorUpdateError,
 )
-from supervisor.misc.filter import filter_data
+from supervisor.misc.filter import (
+    filter_data,
+    sanitize_request_body,
+    sanitize_sensitive_data,
+)
 from supervisor.resolution.const import (
     ContextType,
     IssueType,
@@ -350,3 +354,153 @@ async def test_images_report(coresys):
 
     assert "issues" in event["contexts"]["resolution"]
     assert event["contexts"]["host"]["images"] == ["my/test:image"]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        pytest.param(
+            '{"name": "My backup", "password": "secret"}',
+            '{"name": "My backup", "password": "[Filtered]"}',
+            id="top-level",
+        ),
+        pytest.param(
+            '{"registries": {"ghcr.io": {"username": "me", "password": "secret"}}}',
+            '{"registries": {"ghcr.io": {"username": "[Filtered]", "password": "[Filtered]"}}}',
+            id="nested",
+        ),
+        pytest.param(
+            '{"wifi": {"mode": "infrastructure", "SSID": "home", "psk": "secret"}}',
+            '{"wifi": {"mode": "infrastructure", "SSID": "[Filtered]", "psk": "[Filtered]"}}',
+            id="case-insensitive",
+        ),
+        pytest.param(
+            '[{"access_token": "secret"}, {"slug": "core_ssh"}]',
+            '[{"access_token": "[Filtered]"}, {"slug": "core_ssh"}]',
+            id="list",
+        ),
+        pytest.param('{"diagnostics": true}', '{"diagnostics": true}', id="harmless"),
+        pytest.param("username=me&password=secret", "[Filtered]", id="not-json"),
+    ],
+)
+def test_sanitize_request_body(body: str, expected: str):
+    """Test sensitive values are removed from request bodies."""
+    assert sanitize_request_body(body) == expected
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "password",
+        "access_token",
+        "bearer",
+        "psk",
+        "ssids",
+        "Set-Cookie",
+        "_csrf",
+        "XSRF-TOKEN",
+        "connect.sid",
+        "PHPSESSID",
+        "ip_address",
+        "REMOTE_ADDR",
+        "X-Forwarded-For",
+        "x_real_ip",
+    ],
+)
+def test_sanitize_sensitive_data_key(key: str):
+    """Test values of sensitive keys are removed."""
+    assert sanitize_sensitive_data({key: "secret"}) == {key: "[Filtered]"}
+
+
+@pytest.mark.parametrize("key", ["slug", "address", "inside", "ip", 1])
+def test_sanitize_sensitive_data_harmless_key(key: str | int):
+    """Test values of other keys are kept."""
+    assert sanitize_sensitive_data({key: "value"}) == {key: "value"}
+
+
+async def test_sanitize_sensitive_event_data(coresys: CoreSys):
+    """Test sensitive values are sanitized in all sections of an event."""
+    coresys.config.diagnostics = True
+    event = {
+        "exception": {
+            "values": [
+                {
+                    "value": "boom",
+                    "stacktrace": {
+                        "frames": [
+                            {"function": "no_vars"},
+                            {
+                                "function": "handler",
+                                "vars": {
+                                    "password": "'secret'",
+                                    "body": {"password": "'secret'", "name": "'x'"},
+                                    "slug": "'core_ssh'",
+                                },
+                            },
+                        ]
+                    },
+                }
+            ]
+        },
+        "threads": {
+            "values": [
+                {"id": 1},
+                {
+                    "id": 2,
+                    "stacktrace": {
+                        "frames": [{"vars": {"psk": "'secret'", "slug": "'x'"}}]
+                    },
+                },
+            ]
+        },
+        "stacktrace": {"frames": [{"vars": {"token": "'secret'", "slug": "'x'"}}]},
+        "breadcrumbs": {
+            "values": [
+                {"message": "no data"},
+                {"message": "data", "data": {"password": "secret", "slug": "x"}},
+            ]
+        },
+        "extra": {"password": "secret", "slug": "x"},
+        "request": {
+            "headers": {"X_Real_IP": "203.0.113.7", "Accept": "*/*"},
+            "data": '{"password": "secret"}',
+        },
+    }
+
+    with patch.dict(os.environ, {}, clear=True):
+        filtered = filter_data(coresys, event, {})
+
+    assert filtered["exception"]["values"][0]["stacktrace"]["frames"] == [
+        {"function": "no_vars"},
+        {
+            "function": "handler",
+            "vars": {
+                "password": "[Filtered]",
+                "body": {"password": "[Filtered]", "name": "'x'"},
+                "slug": "'core_ssh'",
+            },
+        },
+    ]
+    assert filtered["threads"]["values"] == [
+        {"id": 1},
+        {
+            "id": 2,
+            "stacktrace": {"frames": [{"vars": {"psk": "[Filtered]", "slug": "'x'"}}]},
+        },
+    ]
+    assert filtered["stacktrace"] == {
+        "frames": [{"vars": {"token": "[Filtered]", "slug": "'x'"}}]
+    }
+    assert filtered["breadcrumbs"]["values"] == [
+        {"message": "no data"},
+        {"message": "data", "data": {"password": "[Filtered]", "slug": "x"}},
+    ]
+    assert filtered["extra"] == {
+        "password": "[Filtered]",
+        "slug": "x",
+        "os.environ": {},
+    }
+    assert filtered["request"] == {
+        "headers": {"X_Real_IP": "[Filtered]", "Accept": "*/*"},
+        "data": '{"password": "[Filtered]"}',
+    }
