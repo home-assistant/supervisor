@@ -389,7 +389,57 @@ class HomeAssistantWebSocket(CoreSysAttributes):
     async def async_supervisor_event_custom(
         self, event: WSEvent, extra_data: dict[str, Any] | None = None
     ) -> None:
-        """Send a supervisor/event message to Home Assistant with custom data."""
+        """Send a supervisor/event message to Home Assistant with custom data.
+
+        The event also goes to the event stream of the API.
+        """
+        self.publish_event(event, extra_data)
+        await self._async_push_event(event, extra_data)
+
+    def supervisor_event_custom(
+        self,
+        event: WSEvent,
+        extra_data: dict[str, Any] | None = None,
+        *,
+        core_only: bool = False,
+    ) -> None:
+        """Send a supervisor/event message to Home Assistant with custom data.
+
+        The event also goes to the event stream of the API, unless core_only is set.
+        """
+        if self.sys_core.state in CLOSING_STATES:
+            return
+        if not core_only:
+            self.publish_event(event, extra_data)
+        self.sys_create_task(self._async_push_event(event, extra_data))
+
+    def supervisor_event(
+        self,
+        event: WSEvent,
+        data: dict[str, Any] | None = None,
+        *,
+        core_only: bool = False,
+    ) -> None:
+        """Send a supervisor/event message to Home Assistant.
+
+        The event also goes to the event stream of the API, unless core_only is set.
+        """
+        self.supervisor_event_custom(
+            event, {ATTR_DATA: data or {}}, core_only=core_only
+        )
+
+    def publish_event(
+        self, event: WSEvent, extra_data: dict[str, Any] | None = None
+    ) -> None:
+        """Publish an event to the event stream of the API only."""
+        self.sys_bus.fire_event(
+            BusEvent.SUPERVISOR_EVENT, {ATTR_EVENT: event, **(extra_data or {})}
+        )
+
+    async def _async_push_event(
+        self, event: WSEvent, extra_data: dict[str, Any] | None
+    ) -> None:
+        """Push a supervisor/event message to Home Assistant."""
         try:
             await self._async_send_command(
                 {
@@ -402,24 +452,6 @@ class HomeAssistantWebSocket(CoreSysAttributes):
             )
         except HomeAssistantWSError as err:
             _LOGGER.error("Could not send message to Home Assistant due to %s", err)
-
-    def supervisor_event_custom(
-        self, event: WSEvent, extra_data: dict[str, Any] | None = None
-    ) -> None:
-        """Send a supervisor/event message to Home Assistant with custom data."""
-        if self.sys_core.state in CLOSING_STATES:
-            return
-        self.sys_create_task(self.async_supervisor_event_custom(event, extra_data))
-
-    def supervisor_event(
-        self, event: WSEvent, data: dict[str, Any] | None = None
-    ) -> None:
-        """Send a supervisor/event message to Home Assistant."""
-        if self.sys_core.state in CLOSING_STATES:
-            return
-        self.sys_create_task(
-            self.async_supervisor_event_custom(event, {ATTR_DATA: data or {}})
-        )
 
     async def async_supervisor_update_event(
         self,

@@ -7,7 +7,7 @@ import logging
 from typing import Any
 
 from ..bus import EventListener
-from ..const import FeatureFlag
+from ..const import ATTR_DATA, FeatureFlag
 from ..coresys import CoreSys, CoreSysAttributes
 from ..exceptions import (
     ResolutionError,
@@ -145,9 +145,7 @@ class ResolutionManager(FileConfiguration, CoreSysAttributes):
 
         # Event on suggestion added to issue
         for issue in self.issues_for_suggestion(suggestion):
-            self.sys_homeassistant.websocket.supervisor_event(
-                WSEvent.ISSUE_CHANGED, self._make_issue_message(issue)
-            )
+            self._send_issue_event(WSEvent.ISSUE_CHANGED, issue, with_suggestions=True)
 
     @property
     def unsupported(self) -> set[UnsupportedReason]:
@@ -192,14 +190,24 @@ class ResolutionManager(FileConfiguration, CoreSysAttributes):
         if err.errno in self._OSERROR_UNHEALTHY_REASONS:
             self.add_unhealthy_reason(self._OSERROR_UNHEALTHY_REASONS[err.errno])
 
-    def _make_issue_message(self, issue: Issue) -> dict[str, Any]:
-        """Make issue into message for core.
-
-        Applies legacy compatibility shim when SUPERVISOR_WEBSOCKET_V2_API is
-        disabled (backward compatible with Home Assistant Core v2026.7 and
-        earlier).
-        """
-        return self._issue_event_data(issue, with_suggestions=True)
+    def _send_issue_event(
+        self, event: WSEvent, issue: Issue, *, with_suggestions: bool = False
+    ) -> None:
+        """Send an issue event to Home Assistant and the event stream of the API."""
+        websocket = self.sys_homeassistant.websocket
+        websocket.publish_event(
+            event,
+            {
+                ATTR_DATA: self._issue_event_data(
+                    issue, with_suggestions=with_suggestions, v2_api=True
+                )
+            },
+        )
+        websocket.supervisor_event(
+            event,
+            self._issue_event_data(issue, with_suggestions=with_suggestions),
+            core_only=True,
+        )
 
     def core_compatible_suggestions(
         self, suggestions: Iterable[Suggestion]
@@ -223,12 +231,21 @@ class ResolutionManager(FileConfiguration, CoreSysAttributes):
         ]
 
     def _issue_event_data(
-        self, issue: Issue, *, with_suggestions: bool = False
+        self,
+        issue: Issue,
+        *,
+        with_suggestions: bool = False,
+        v2_api: bool | None = None,
     ) -> dict[str, Any]:
-        """Build issue payload and apply legacy compatibility if needed."""
-        v2_api = self.sys_config.feature_flags.get(
-            FeatureFlag.SUPERVISOR_WEBSOCKET_V2_API, False
-        )
+        """Build issue payload and apply legacy compatibility if needed.
+
+        Without v2_api the SUPERVISOR_WEBSOCKET_V2_API feature flag decides
+        (legacy is compatible with Home Assistant Core v2026.7 and earlier).
+        """
+        if v2_api is None:
+            v2_api = self.sys_config.feature_flags.get(
+                FeatureFlag.SUPERVISOR_WEBSOCKET_V2_API, False
+            )
 
         if with_suggestions:
             suggestions: Iterable[Suggestion] = self.suggestions_for_issue(issue)
@@ -313,9 +330,7 @@ class ResolutionManager(FileConfiguration, CoreSysAttributes):
         self._issues.append(issue)
 
         # Event on issue creation
-        self.sys_homeassistant.websocket.supervisor_event(
-            WSEvent.ISSUE_CHANGED, self._make_issue_message(issue)
-        )
+        self._send_issue_event(WSEvent.ISSUE_CHANGED, issue, with_suggestions=True)
 
     async def load(self):
         """Load the resolution manager."""
@@ -351,9 +366,7 @@ class ResolutionManager(FileConfiguration, CoreSysAttributes):
 
         # Event on suggestion removed from issues
         for issue in self.issues_for_suggestion(suggestion):
-            self.sys_homeassistant.websocket.supervisor_event(
-                WSEvent.ISSUE_CHANGED, self._make_issue_message(issue)
-            )
+            self._send_issue_event(WSEvent.ISSUE_CHANGED, issue, with_suggestions=True)
 
     def dismiss_issue(self, issue: Issue) -> None:
         """Dismiss suggested action."""
@@ -361,9 +374,7 @@ class ResolutionManager(FileConfiguration, CoreSysAttributes):
         self._issues.remove(issue)
 
         # Event on issue removal
-        self.sys_homeassistant.websocket.supervisor_event(
-            WSEvent.ISSUE_REMOVED, self._issue_event_data(issue)
-        )
+        self._send_issue_event(WSEvent.ISSUE_REMOVED, issue)
 
         # Clean up any orphaned suggestions
         for suggestion in self.suggestions_for_issue(issue):
