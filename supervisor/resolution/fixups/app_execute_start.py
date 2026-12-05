@@ -4,6 +4,7 @@ import logging
 
 from ...const import AppState
 from ...coresys import CoreSys
+from ...docker.const import ContainerState
 from ...exceptions import AppsError
 from ..const import ContextType, IssueType, SuggestionType
 from ..data import Suggestion
@@ -34,9 +35,16 @@ class FixupAppExecuteStart(FixupBase):
         # Start app
         start_task = await app.start()
 
-        # Wait for app start. If it ends up in error or unknown state it's not fixed
+        # Wait for app start. If it ends up in error or unknown state it's not fixed.
+        # Unhealthy is also a failure while the watchdog restart failed issue is still present.
         await start_task
-        if app.state in {AppState.ERROR, AppState.UNKNOWN}:
+        if app.state in {AppState.ERROR, AppState.UNKNOWN} or (
+            app.container_state == ContainerState.UNHEALTHY
+            and self.sys_resolution.get_issue_if_present(
+                app.watchdog_restart_failed_issue
+            )
+            is not None
+        ):
             raise AppsError(
                 f"App {suggestion.reference} could not start successfully",
                 _LOGGER.error,
@@ -55,7 +63,11 @@ class FixupAppExecuteStart(FixupBase):
     @property
     def issues(self) -> list[IssueType]:
         """Return a IssueType enum list."""
-        return [IssueType.BOOT_FAIL, IssueType.APP_PORT_CONFLICT]
+        return [
+            IssueType.APP_PORT_CONFLICT,
+            IssueType.BOOT_FAIL,
+            IssueType.WATCHDOG_RESTART_FAILED,
+        ]
 
     @property
     def auto(self) -> bool:

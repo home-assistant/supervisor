@@ -122,6 +122,7 @@ class IssueType(StrEnum):
     SYSTEMD_UNIT_FAILED = "systemd_unit_failed"
     UPDATE_FAILED = "update_failed"
     UPDATE_ROLLBACK = "update_rollback"
+    WATCHDOG_RESTART_FAILED = "watchdog_restart_failed"
 
 
 class SuggestionType(StrEnum):

@@ -23,6 +23,7 @@ from supervisor.apps.app import App
 from supervisor.apps.const import (
     WATCHDOG_MAX_ATTEMPTS,
     WATCHDOG_RETRY_SECONDS,
+    WATCHDOG_THROTTLE_MAX_CALLS,
     AppBackupMode,
     AppOperation,
     AppOperationInitiator,
@@ -85,7 +86,7 @@ from supervisor.resolution.const import (
     SuggestionType,
     UnhealthyReason,
 )
-from supervisor.resolution.data import Issue
+from supervisor.resolution.data import Issue, Suggestion
 from supervisor.store.app import AppStore
 from supervisor.utils.dt import utcnow
 
@@ -673,6 +674,8 @@ async def test_watchdog_port_conflict_does_not_retry(
         sleep.assert_not_awaited()
         capture_exception.assert_not_called()
         assert f"Watchdog cannot restart app {install_app_ssh.name}" in caplog.text
+        assert coresys.resolution.issues == []
+        assert coresys.resolution.suggestions == []
 
 
 async def test_watchdog_retries_socket_error(
@@ -862,6 +865,14 @@ async def test_watchdog_configuration_error(
     capture_exception.assert_not_called()
     assert not [r for r in caplog.records if r.levelno >= logging.CRITICAL]
     assert message in caplog.text
+    assert coresys.resolution.issues == [install_app_ssh.watchdog_restart_failed_issue]
+    assert coresys.resolution.suggestions == [
+        Suggestion(
+            SuggestionType.EXECUTE_START,
+            ContextType.ADDON,
+            reference=install_app_ssh.slug,
+        )
+    ]
 
 
 @pytest.mark.parametrize(
@@ -922,6 +933,7 @@ def _uninstall_app(app: App) -> None:
         "expected_starts",
         "expected_sleeps",
         "gave_up",
+        "expected_resolution",
     ),
     [
         pytest.param(
@@ -934,6 +946,22 @@ def _uninstall_app(app: App) -> None:
             WATCHDOG_MAX_ATTEMPTS,
             _ALL_BACKOFF_SLEEPS,
             True,
+            (
+                [
+                    Issue(
+                        IssueType.WATCHDOG_RESTART_FAILED,
+                        ContextType.ADDON,
+                        reference=TEST_ADDON_SLUG,
+                    )
+                ],
+                [
+                    Suggestion(
+                        SuggestionType.EXECUTE_START,
+                        ContextType.ADDON,
+                        reference=TEST_ADDON_SLUG,
+                    )
+                ],
+            ),
             id="container_removed",
         ),
         pytest.param(
@@ -946,6 +974,22 @@ def _uninstall_app(app: App) -> None:
             WATCHDOG_MAX_ATTEMPTS,
             _ALL_BACKOFF_SLEEPS,
             True,
+            (
+                [
+                    Issue(
+                        IssueType.WATCHDOG_RESTART_FAILED,
+                        ContextType.ADDON,
+                        reference=TEST_ADDON_SLUG,
+                    )
+                ],
+                [
+                    Suggestion(
+                        SuggestionType.EXECUTE_START,
+                        ContextType.ADDON,
+                        reference=TEST_ADDON_SLUG,
+                    )
+                ],
+            ),
             id="container_created_not_started",
         ),
         pytest.param(
@@ -955,6 +999,7 @@ def _uninstall_app(app: App) -> None:
             2,
             [call(WATCHDOG_RETRY_SECONDS)],
             False,
+            ([], []),
             id="manual_stop",
         ),
         pytest.param(
@@ -964,6 +1009,7 @@ def _uninstall_app(app: App) -> None:
             2,
             [call(WATCHDOG_RETRY_SECONDS)],
             False,
+            ([], []),
             id="watchdog_disabled",
         ),
         pytest.param(
@@ -973,6 +1019,7 @@ def _uninstall_app(app: App) -> None:
             2,
             [call(WATCHDOG_RETRY_SECONDS)],
             False,
+            ([], []),
             id="uninstall",
         ),
         pytest.param(
@@ -982,6 +1029,7 @@ def _uninstall_app(app: App) -> None:
             1,
             [],
             False,
+            ([], []),
             id="started_during_attempt",
         ),
         pytest.param(
@@ -991,6 +1039,7 @@ def _uninstall_app(app: App) -> None:
             1,
             [call(WATCHDOG_RETRY_SECONDS)],
             False,
+            ([], []),
             id="manual_stop_during_backoff",
         ),
         pytest.param(
@@ -1000,6 +1049,7 @@ def _uninstall_app(app: App) -> None:
             1,
             [call(WATCHDOG_RETRY_SECONDS)],
             False,
+            ([], []),
             id="watchdog_disabled_during_backoff",
         ),
         pytest.param(
@@ -1009,6 +1059,7 @@ def _uninstall_app(app: App) -> None:
             1,
             [call(WATCHDOG_RETRY_SECONDS)],
             False,
+            ([], []),
             id="uninstall_during_backoff",
         ),
         pytest.param(
@@ -1018,6 +1069,7 @@ def _uninstall_app(app: App) -> None:
             1,
             [call(WATCHDOG_RETRY_SECONDS)],
             False,
+            ([], []),
             id="started_during_backoff",
         ),
     ],
@@ -1032,6 +1084,7 @@ async def test_watchdog_retries_after_failed_container_removed(
     expected_starts: int,
     expected_sleeps: list[Any],
     gave_up: bool,
+    expected_resolution: tuple[list[Issue], list[Suggestion]],
 ) -> None:
     """Watchdog keeps retrying a failed app after removing its container."""
     with patch.object(DockerApp, "attach"):
@@ -1078,6 +1131,10 @@ async def test_watchdog_retries_after_failed_container_removed(
         assert (
             f"failed all {WATCHDOG_MAX_ATTEMPTS} attempts" in caplog.text
         ) is gave_up
+        assert (
+            coresys.resolution.issues,
+            coresys.resolution.suggestions,
+        ) == expected_resolution
 
 
 async def test_watchdog_retries_unhealthy(
@@ -1111,6 +1168,14 @@ async def test_watchdog_retries_unhealthy(
     assert sleep.await_args_list == _ALL_BACKOFF_SLEEPS
     assert install_app_ssh._manual_stop is False  # pylint: disable=protected-access
     assert f"failed all {WATCHDOG_MAX_ATTEMPTS} attempts" in caplog.text
+    assert coresys.resolution.issues == [install_app_ssh.watchdog_restart_failed_issue]
+    assert coresys.resolution.suggestions == [
+        Suggestion(
+            SuggestionType.EXECUTE_START,
+            ContextType.ADDON,
+            reference=install_app_ssh.slug,
+        )
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1121,6 +1186,7 @@ async def test_watchdog_retries_unhealthy(
         "expected_starts",
         "expected_sleeps",
         "gave_up",
+        "expected_resolution",
     ),
     [
         pytest.param(
@@ -1135,6 +1201,7 @@ async def test_watchdog_retries_unhealthy(
             2,
             [call(WATCHDOG_RETRY_SECONDS)],
             False,
+            ([], []),
             id="failed_recovers",
         ),
         pytest.param(
@@ -1149,6 +1216,7 @@ async def test_watchdog_retries_unhealthy(
             2,
             [call(WATCHDOG_RETRY_SECONDS)],
             False,
+            ([], []),
             id="unhealthy_recovers",
         ),
         pytest.param(
@@ -1158,6 +1226,22 @@ async def test_watchdog_retries_unhealthy(
             WATCHDOG_MAX_ATTEMPTS,
             _ALL_BACKOFF_SLEEPS,
             True,
+            (
+                [
+                    Issue(
+                        IssueType.WATCHDOG_RESTART_FAILED,
+                        ContextType.ADDON,
+                        reference=TEST_ADDON_SLUG,
+                    )
+                ],
+                [
+                    Suggestion(
+                        SuggestionType.EXECUTE_START,
+                        ContextType.ADDON,
+                        reference=TEST_ADDON_SLUG,
+                    )
+                ],
+            ),
             id="failed_exhausts",
         ),
         pytest.param(
@@ -1167,6 +1251,16 @@ async def test_watchdog_retries_unhealthy(
             WATCHDOG_MAX_ATTEMPTS,
             _ALL_BACKOFF_SLEEPS,
             True,
+            (
+                [
+                    Issue(
+                        IssueType.WATCHDOG_RESTART_FAILED,
+                        ContextType.ADDON,
+                        reference=TEST_ADDON_SLUG,
+                    )
+                ],
+                [],
+            ),
             id="unhealthy_exhausts",
         ),
     ],
@@ -1181,6 +1275,7 @@ async def test_watchdog_restarts_again_if_not_running(
     expected_starts: int,
     expected_sleeps: list[Any],
     gave_up: bool,
+    expected_resolution: tuple[list[Issue], list[Suggestion]],
 ) -> None:
     """Test the watchdog backs off and retries if the app is down after a start."""
     with patch.object(DockerApp, "attach"):
@@ -1214,6 +1309,225 @@ async def test_watchdog_restarts_again_if_not_running(
     # App startup/healthcheck failures are not Supervisor errors
     capture_exception.assert_not_called()
     assert not [r for r in caplog.records if r.levelno >= logging.CRITICAL]
+
+    assert (
+        coresys.resolution.issues,
+        coresys.resolution.suggestions,
+    ) == expected_resolution
+
+
+async def test_watchdog_unhealthy_clears_stale_start_suggestion(
+    coresys: CoreSys, install_app_ssh: App
+) -> None:
+    """Test giving up on unhealthy dismisses any existing execute_start suggestion."""
+    with patch.object(DockerApp, "attach"):
+        await install_app_ssh.load()
+
+    install_app_ssh.watchdog = True
+    install_app_ssh._manual_stop = False  # pylint: disable=protected-access
+    coresys.resolution.add_issue(
+        install_app_ssh.watchdog_restart_failed_issue,
+        suggestions=[SuggestionType.EXECUTE_START],
+    )
+
+    done_task = asyncio.get_running_loop().create_future()
+    done_task.set_result(None)
+    with (
+        patch.object(App, "start", AsyncMock(return_value=done_task)),
+        patch.object(
+            DockerApp,
+            "current_state",
+            return_value=ContainerState.UNHEALTHY,
+        ),
+        patch.object(DockerApp, "stop"),
+        patch("supervisor.apps.app.asyncio.sleep"),
+    ):
+        await _fire_test_event(
+            coresys, f"app_{TEST_ADDON_SLUG}", ContainerState.UNHEALTHY
+        )
+
+    assert coresys.resolution.issues == [install_app_ssh.watchdog_restart_failed_issue]
+    assert coresys.resolution.suggestions == []
+
+
+@pytest.mark.parametrize(
+    ("trigger_state", "exit_code", "expected_suggestions"),
+    [
+        pytest.param(
+            ContainerState.FAILED,
+            1,
+            [
+                Suggestion(
+                    SuggestionType.EXECUTE_START,
+                    ContextType.ADDON,
+                    reference=TEST_ADDON_SLUG,
+                )
+            ],
+            id="failed",
+        ),
+        pytest.param(
+            ContainerState.UNHEALTHY,
+            None,
+            [],
+            id="unhealthy",
+        ),
+    ],
+)
+async def test_watchdog_rate_limit_creates_issue(
+    coresys: CoreSys,
+    install_app_ssh: App,
+    caplog: pytest.LogCaptureFixture,
+    trigger_state: ContainerState,
+    exit_code: int | None,
+    expected_suggestions: list[Suggestion],
+) -> None:
+    """Test hitting the watchdog rate limit raises a repair issue."""
+    with patch.object(DockerApp, "attach"):
+        await install_app_ssh.load()
+
+    install_app_ssh.watchdog = True
+    install_app_ssh._manual_stop = False  # pylint: disable=protected-access
+
+    done_task = asyncio.get_running_loop().create_future()
+    done_task.set_result(None)
+    with (
+        patch.object(App, "start", AsyncMock(return_value=done_task)),
+        patch.object(
+            DockerApp,
+            "current_state",
+            side_effect=[trigger_state, ContainerState.RUNNING]
+            * WATCHDOG_THROTTLE_MAX_CALLS,
+        ),
+        patch.object(DockerApp, "stop"),
+        patch("supervisor.apps.app.asyncio.sleep"),
+    ):
+        for _ in range(WATCHDOG_THROTTLE_MAX_CALLS):
+            await _fire_test_event(
+                coresys,
+                f"app_{TEST_ADDON_SLUG}",
+                trigger_state,
+                exit_code=exit_code,
+            )
+
+        assert coresys.resolution.issues == []
+
+        caplog.clear()
+        await _fire_test_event(
+            coresys,
+            f"app_{TEST_ADDON_SLUG}",
+            trigger_state,
+            exit_code=exit_code,
+        )
+
+    assert f"Watchdog rate limit exceeded for app {install_app_ssh.name}" in caplog.text
+    assert coresys.resolution.issues == [install_app_ssh.watchdog_restart_failed_issue]
+    assert coresys.resolution.suggestions == expected_suggestions
+
+
+@pytest.mark.parametrize(
+    ("initial_state", "initial_container_state", "container_state", "dismissed"),
+    [
+        pytest.param(
+            AppState.ERROR,
+            ContainerState.FAILED,
+            ContainerState.RUNNING,
+            True,
+            id="running",
+        ),
+        pytest.param(
+            AppState.STARTED,
+            ContainerState.UNHEALTHY,
+            ContainerState.HEALTHY,
+            True,
+            id="healthy",
+        ),
+        pytest.param(
+            AppState.STARTED,
+            ContainerState.UNHEALTHY,
+            ContainerState.UNHEALTHY,
+            False,
+            id="unhealthy",
+        ),
+    ],
+)
+async def test_watchdog_restart_failed_issue_dismissed_on_state(
+    coresys: CoreSys,
+    install_app_ssh: App,
+    initial_state: AppState,
+    initial_container_state: ContainerState,
+    container_state: ContainerState,
+    dismissed: bool,
+) -> None:
+    """Test watchdog failed issue clears when the app is running and healthy."""
+    with patch.object(DockerApp, "attach"):
+        await install_app_ssh.load()
+
+    force_app_state(install_app_ssh, initial_state)
+    install_app_ssh._container_state = initial_container_state  # pylint: disable=protected-access
+    coresys.resolution.add_issue(
+        install_app_ssh.watchdog_restart_failed_issue,
+        suggestions=[SuggestionType.EXECUTE_START],
+    )
+
+    await _fire_test_event(coresys, f"app_{TEST_ADDON_SLUG}", container_state)
+
+    assert (
+        install_app_ssh.watchdog_restart_failed_issue not in coresys.resolution.issues
+    ) is dismissed
+
+
+async def test_watchdog_restart_failed_issue_dismissed_on_disable_watchdog(
+    coresys: CoreSys, install_app_ssh: App
+) -> None:
+    """Test disabling the watchdog dismisses the watchdog failed issue."""
+    install_app_ssh.watchdog = True
+    coresys.resolution.add_issue(
+        install_app_ssh.watchdog_restart_failed_issue,
+        suggestions=[SuggestionType.EXECUTE_START],
+    )
+
+    install_app_ssh.watchdog = False
+
+    assert coresys.resolution.issues == []
+    assert coresys.resolution.suggestions == []
+
+
+async def test_watchdog_restart_failed_issue_dismissed_on_stop(
+    coresys: CoreSys, install_app_ssh: App
+) -> None:
+    """Test stopping the app manually dismisses the watchdog failed issue."""
+    coresys.resolution.add_issue(
+        install_app_ssh.watchdog_restart_failed_issue,
+        suggestions=[SuggestionType.EXECUTE_START],
+    )
+
+    with patch.object(DockerApp, "stop"):
+        await install_app_ssh.stop()
+
+    assert coresys.resolution.issues == []
+    assert coresys.resolution.suggestions == []
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data")
+async def test_watchdog_restart_failed_issue_dismissed_on_uninstall(
+    coresys: CoreSys, install_app_ssh: App
+) -> None:
+    """Test uninstalling the app dismisses the watchdog failed issue."""
+    coresys.resolution.add_issue(
+        install_app_ssh.watchdog_restart_failed_issue,
+        suggestions=[SuggestionType.EXECUTE_START],
+    )
+
+    with (
+        patch.object(DockerApp, "remove"),
+        patch.object(App, "uninstall_apparmor"),
+        patch.object(App, "unload"),
+        patch.object(coresys.apps.data, "uninstall"),
+    ):
+        await install_app_ssh.uninstall(remove_config=False)
+
+    assert coresys.resolution.issues == []
+    assert coresys.resolution.suggestions == []
 
 
 @pytest.mark.parametrize(
