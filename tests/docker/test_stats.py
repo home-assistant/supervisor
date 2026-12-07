@@ -46,7 +46,7 @@ async def test_memory_usage(stats_mock: str):
     [
         pytest.param("container_stats", 0, 0, id="no-blkio-stats"),
         pytest.param("container_stats_cgroupv1", 555053056, 9285632, id="cgroupv1"),
-        pytest.param("container_stats_cgroupv2", 0, 413696, id="cgroupv2"),
+        pytest.param("container_stats_cgroupv2", 2584576, 413696, id="cgroupv2"),
     ],
 )
 def test_block_io(stats_mock: str, blk_read: int, blk_write: int):
