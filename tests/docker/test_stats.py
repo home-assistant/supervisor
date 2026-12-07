@@ -39,3 +39,19 @@ async def test_memory_usage(stats_mock: str):
     assert stats.memory_limit == 4000000000
     assert stats.memory_usage == 59700000
     assert stats.memory_percent == 1.49
+
+
+@pytest.mark.parametrize(
+    ("stats_mock", "blk_read", "blk_write"),
+    [
+        pytest.param("container_stats", 0, 0, id="no-blkio-stats"),
+        pytest.param("container_stats_cgroupv1", 555053056, 9285632, id="cgroupv1"),
+        pytest.param("container_stats_cgroupv2", 0, 413696, id="cgroupv2"),
+    ],
+)
+def test_block_io(stats_mock: str, blk_read: int, blk_write: int):
+    """Test block IO calculation."""
+    stats = DockerStats(load_json_fixture(f"{stats_mock}.json"))
+
+    assert stats.blk_read == blk_read
+    assert stats.blk_write == blk_write
