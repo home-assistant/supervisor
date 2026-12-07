@@ -5,11 +5,12 @@ Code: https://github.com/home-assistant/plugin-cli
 
 from collections.abc import Awaitable
 import logging
+import os
 import secrets
 
 from awesomeversion import AwesomeVersion
 
-from ..const import ATTR_ACCESS_TOKEN
+from ..const import ATTR_ACCESS_TOKEN, ENV_SUPERVISOR_HOST_CLI
 from ..coresys import CoreSys
 from ..docker.cli import DockerCli
 from ..docker.const import ContainerState
@@ -64,6 +65,16 @@ class PluginCli(PluginBase):
         self.instance: DockerCli = DockerCli(coresys)
 
     @property
+    def enabled(self) -> bool:
+        """Return True if the plugin is enabled and the host OS has no ha of its own."""
+        return not self.host_has_cli and super().enabled
+
+    @property
+    def host_has_cli(self) -> bool:
+        """Return True if the host OS ships ha talking to the host OS socket."""
+        return os.environ.get(ENV_SUPERVISOR_HOST_CLI) == "1"
+
+    @property
     def default_image(self) -> str:
         """Return default image for cli plugin."""
         if self.sys_updater.image_cli:
@@ -89,8 +100,25 @@ class PluginCli(PluginBase):
         """Update local HA cli."""
         await super().update(version)
 
+    async def load(self) -> None:
+        """Load the cli plugin and drop the token of a disabled one."""
+        if not self.enabled and self._data.pop(ATTR_ACCESS_TOKEN, None):
+            await self.save_data()
+        await super().load()
+
     async def start(self) -> None:
         """Run cli with a new API token."""
+        # Reject a disabled cli before it gets a token the API accepts as the host
+        if not self.enabled:
+            raise self.errors.disabled(logger=_LOGGER.error)
+
+        # The mount source must exist even when the host OS socket failed to bind
+        try:
+            await self.sys_run_in_executor(self.sys_host.ensure_run_dirs)
+        except OSError as err:
+            _LOGGER.error("Can't create socket folder for the cli: %s", err)
+            raise CliStartError from err
+
         self._data[ATTR_ACCESS_TOKEN] = secrets.token_hex(56)
         await self.save_data()
         await super().start()

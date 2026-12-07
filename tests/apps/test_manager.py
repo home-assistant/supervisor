@@ -545,6 +545,53 @@ async def test_rebuild(
     assert bool(start_task) is (status == "running")
 
 
+@pytest.mark.parametrize(
+    ("need_build", "cache_queries", "prune_calls"),
+    [
+        pytest.param(True, 2, [call(filters={"id": "^(dropped)$"})], id="local-build"),
+        pytest.param(False, 0, [], id="prebuilt-image"),
+    ],
+)
+@pytest.mark.usefixtures("tmp_supervisor_data", "path_extern")
+async def test_rebuild_prunes_build_cache(
+    coresys: CoreSys,
+    install_app_ssh: App,
+    build_cache_query: AsyncMock,
+    need_build: bool,
+    cache_queries: int,
+    prune_calls: list,
+):
+    """Test rebuild prunes only the layers of the old image the new one dropped."""
+    install_app_ssh.path_data.mkdir()
+    await install_app_ssh.load()
+    build_cache_query.side_effect = [
+        {
+            "BuildCache": [
+                {"ID": "dropped", "Shared": True, "InUse": False},
+                {"ID": "reused", "Shared": True, "InUse": False},
+            ]
+        },
+        {
+            "BuildCache": [
+                {"ID": "dropped", "Shared": False, "InUse": False},
+                {"ID": "reused", "Shared": True, "InUse": False},
+            ]
+        },
+    ]
+
+    with (
+        patch.object(DockerApp, "_build"),
+        patch.object(DockerInterface, "install"),
+        patch.object(DockerApp, "is_running", return_value=False),
+        patch.object(App, "need_build", new=PropertyMock(return_value=need_build)),
+    ):
+        await coresys.apps.rebuild(TEST_ADDON_SLUG, force=True)
+    await coresys.block_till_done()
+
+    assert build_cache_query.call_count == cache_queries
+    assert coresys.docker.images.prune_builds.call_args_list == prune_calls
+
+
 @pytest.mark.usefixtures("tmp_supervisor_data", "path_extern")
 async def test_start_wait_resolved_on_uninstall_in_startup(
     coresys: CoreSys,
@@ -627,12 +674,14 @@ async def test_repository_file_error(
 
 async def test_store_data_changes_during_update(coresys: CoreSys, install_app_ssh: App):
     """Test store data changing for an app during an update does not cause errors."""
+    update_started = asyncio.Event()
     event = asyncio.Event()
     coresys.store.data.apps["local_ssh"]["image"] = "test_image"
     coresys.store.data.apps["local_ssh"]["version"] = AwesomeVersion("1.1.1")
 
     async def simulate_update():
         async def mock_update(_, version, image, *args, **kwargs):
+            update_started.set()
             assert version == AwesomeVersion("1.1.1")
             assert image == "test_image"
             await event.wait()
@@ -650,7 +699,9 @@ async def test_store_data_changes_during_update(coresys: CoreSys, install_app_ss
             )
 
     update_task = coresys.create_task(simulate_update())
-    await asyncio.sleep(0)
+    # The job conditions suspend before the update reads the store data
+    async with asyncio.timeout(10):
+        await update_started.wait()
 
     with patch.object(RepositoryLocal, "update", return_value=True):
         await coresys.store.reload()
@@ -713,7 +764,7 @@ async def test_watchdog_runs_during_update(
 
 
 async def test_shared_image_kept_on_uninstall(
-    coresys: CoreSys, install_app_example: App
+    coresys: CoreSys, build_cache_query: AsyncMock, install_app_example: App
 ):
     """Test if two apps share an image it is not removed on uninstall."""
     # Clone example to a new mock copy so two share an image
@@ -731,7 +782,9 @@ async def test_shared_image_kept_on_uninstall(
     latest = f"{install_app_example.image}:latest"
 
     await coresys.apps.uninstall("local_example2")
+    await coresys.block_till_done()
     coresys.docker.images.delete.assert_not_called()
+    build_cache_query.assert_not_called()
     assert not coresys.apps.get("local_example2", local_only=True)
 
     await coresys.apps.uninstall("local_example")
@@ -739,6 +792,30 @@ async def test_shared_image_kept_on_uninstall(
     assert coresys.docker.images.delete.call_args_list[0] == call(latest, force=True)
     assert coresys.docker.images.delete.call_args_list[1] == call(image, force=True)
     assert not coresys.apps.get("local_example", local_only=True)
+
+
+@pytest.mark.parametrize(
+    ("slug", "pruned"),
+    [
+        pytest.param("local_example", True, id="local-build"),
+        pytest.param("local_example_image", False, id="prebuilt-image"),
+    ],
+)
+@pytest.mark.usefixtures("install_app_example", "install_app_example_image")
+async def test_uninstall_prunes_build_cache(
+    coresys: CoreSys, build_cache_query: AsyncMock, slug: str, pruned: bool
+):
+    """Test uninstall prunes the build cache of locally built images."""
+    build_cache_query.side_effect = [
+        {"BuildCache": [{"ID": "removed", "Shared": True, "InUse": False}]},
+        {"BuildCache": [{"ID": "removed", "Shared": False, "InUse": False}]},
+    ]
+
+    await coresys.apps.uninstall(slug)
+    await coresys.block_till_done()
+
+    assert build_cache_query.called is pruned
+    assert coresys.docker.images.prune_builds.called is pruned
 
 
 @pytest.mark.usefixtures("tmp_supervisor_data", "path_extern")

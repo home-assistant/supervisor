@@ -244,6 +244,45 @@ async def test_generate_from_wireless_mode_and_security(
     assert connection_payload["802-11-wireless-security"]["psk"].value == "supersecret"
 
 
+async def test_generate_from_wireless_sae(network_manager: NetworkManager):
+    """Test WPA3-Personal (sae) auth sets key-mgmt sae and the psk."""
+    wireless_interface = Interface(
+        name="wlan0",
+        mac="",
+        path="",
+        enabled=True,
+        connected=True,
+        primary=False,
+        type=InterfaceType.WIRELESS,
+        ipv4=IpConfig([], None, [], None),
+        ipv4setting=IpSetting(InterfaceMethod.AUTO, [], None, None, []),
+        ipv6=IpConfig([], None, [], None),
+        ipv6setting=Ip6Setting(InterfaceMethod.AUTO, [], None, None, []),
+        wifi=WifiConfig(
+            mode=WifiMode.INFRASTRUCTURE,
+            ssid=b"TestWpa3",
+            auth=AuthMethod.SAE,
+            psk="supersecret",
+            signal=None,
+        ),
+        vlan=None,
+        mdns=MulticastDnsMode.RESOLVE,
+        llmnr=MulticastDnsMode.OFF,
+    )
+
+    connection_payload = get_connection_from_interface(
+        wireless_interface, network_manager
+    )
+    security = connection_payload["802-11-wireless-security"]
+    assert security["key-mgmt"].value == "sae"
+    assert security["psk"].value == "supersecret"
+    assert "auth-alg" not in security
+    assert (
+        connection_payload["802-11-wireless"]["security"].value
+        == "802-11-wireless-security"
+    )
+
+
 async def test_generate_from_wireless_unsupported_auth_leaves_security_untouched(
     network_manager: NetworkManager,
 ):

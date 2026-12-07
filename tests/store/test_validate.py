@@ -1,5 +1,7 @@
 """Test schema validation."""
 
+from typing import Any
+
 import pytest
 from voluptuous import Invalid
 
@@ -19,9 +21,11 @@ from supervisor.store.validate import repositories
             False,
         ),
         (["https://fail.com/duplicate", "https://fail.com/duplicate"], False),
+        ([{"repository": "https://github.com/hassio-addons/repository"}], False),
+        ([42], False),
     ],
 )
-async def test_repository_validate(repo_list: list[str], valid: bool):
+async def test_repository_validate(repo_list: list[Any], valid: bool):
     """Test repository list validate."""
     if valid:
         assert repositories(repo_list) == repo_list

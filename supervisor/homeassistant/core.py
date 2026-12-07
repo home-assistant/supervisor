@@ -122,6 +122,12 @@ class HomeAssistantCore(JobGroup):
         """Return True if system is in error."""
         return self._error_state
 
+    def clear_error_state(self) -> None:
+        """Clear error state once Core was observed running again."""
+        if self._error_state:
+            _LOGGER.info("Home Assistant Core is running again, clearing error state")
+            self._error_state = False
+
     async def load(self) -> None:
         """Prepare Home Assistant object."""
         self._watchdog_listener = self.sys_bus.register_event(
@@ -467,8 +473,11 @@ class HomeAssistantCore(JobGroup):
         # _update() correspondingly skipped the start step, so there is no
         # running Core to health-check. Returning early avoids a spurious
         # rollback that would otherwise overwrite the freshly installed
-        # image with the previous version.
+        # image with the previous version. Nothing removes the previous
+        # image later, so clean it up here.
         if not running:
+            with suppress(DockerError):
+                await self.instance.cleanup(old_image=old_image)
             return
 
         if not self.error_state and rollback_version:
@@ -990,8 +999,10 @@ class HomeAssistantCore(JobGroup):
         """Restart unhealthy or failed Home Assistant."""
         attempts = 0
         while await self.instance.current_state() == state:
-            # Don't interrupt a task in progress or if rollback is handling it
-            if not (self.in_progress or self.error_state):
+            if self.in_progress:
+                # Don't interrupt a task in progress, e.g. an update rollback
+                pass
+            else:
                 if state == ContainerState.FAILED:
                     _LOGGER.warning(
                         "Watchdog found Home Assistant exited with code %d, "
