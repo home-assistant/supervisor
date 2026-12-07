@@ -108,6 +108,7 @@ SETTINGS_1_FIXTURE: dict[str, dict[str, Variant]] = settings_update(
                         "dest": Variant("s", "192.168.122.0"),
                         "prefix": Variant("u", 24),
                         "next-hop": Variant("s", "10.10.10.1"),
+                        "table": Variant("u", 80),
                     }
                 ],
             ),

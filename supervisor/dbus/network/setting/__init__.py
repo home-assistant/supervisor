@@ -82,6 +82,7 @@ _IP_IGNORE_FIELDS = [
     CONF_ATTR_IPV6_PRIVACY,
     "addresses",
     "dns-data",
+    "routes",
 ]
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)

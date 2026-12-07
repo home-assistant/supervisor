@@ -88,7 +88,10 @@ async def test_ethernet_update(
     assert settings["ipv4"]["route-data"].value[0]["next-hop"] == Variant(
         "s", "10.10.10.1"
     )
-    assert settings["ipv4"]["routes"] == Variant("aau", [[8038592, 24, 17435146, 0]])
+    # NetworkManager ignores route-data when the deprecated routes key is sent,
+    # which would drop route attributes such as table
+    assert settings["ipv4"]["route-data"].value[0]["table"] == Variant("u", 80)
+    assert "routes" not in settings["ipv4"]
 
     assert "ipv6" in settings
     assert settings["ipv6"]["method"] == Variant("s", "auto")
