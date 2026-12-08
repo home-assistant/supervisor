@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractContextManager, nullcontext
 from datetime import timedelta
 import errno
 from http import HTTPStatus
@@ -60,6 +61,7 @@ from supervisor.exceptions import (
     AppRepositoryFileUnsafeError,
     AppsError,
     AppsJobError,
+    AppSlugTooLongForCoreSocketError,
     AppSocketDirsError,
     AppSocketListenError,
     AppStatsTimeoutError,
@@ -1870,24 +1872,6 @@ def test_supervisor_api_tcp_long_slug(
 
 
 @pytest.mark.parametrize(
-    ("homeassistant_api", "slug_max_length", "expected"),
-    [
-        pytest.param(True, 60, True, id="core-api"),
-        pytest.param(False, 60, False, id="no-core-api"),
-        pytest.param(True, 5, False, id="long-slug"),
-    ],
-)
-def test_with_core_socket(
-    install_app_ssh: App, homeassistant_api: bool, slug_max_length: int, expected: bool
-) -> None:
-    """Test Core listens for apps with Core API access whose slug fits."""
-    install_app_ssh.data["homeassistant_api"] = homeassistant_api
-
-    with patch("supervisor.apps.model.SLUG_MAX_LENGTH", slug_max_length):
-        assert install_app_ssh.with_core_socket is expected
-
-
-@pytest.mark.parametrize(
     ("homeassistant_api", "expected"),
     [
         pytest.param(True, HomeAssistantAPIRole.ADMIN, id="core-api"),
@@ -1904,47 +1888,32 @@ def test_homeassistant_api_role(
 
 
 @pytest.mark.parametrize(
-    ("config", "core_min_version", "slug_max_length", "expected"),
+    ("config", "core_min_version", "expected"),
     [
-        pytest.param({}, "2027.1.0", 60, True, id="default"),
-        pytest.param(
-            {"homeassistant_api": False}, "2027.1.0", 60, False, id="no-core-api"
-        ),
-        pytest.param(
-            {"homeassistant_api_proxy": True}, "2027.1.0", 60, True, id="proxy"
-        ),
+        pytest.param({}, "2027.1.0", True, id="default"),
+        pytest.param({"homeassistant_api": False}, "2027.1.0", False, id="no-core-api"),
+        pytest.param({"homeassistant_api_proxy": True}, "2027.1.0", True, id="proxy"),
         pytest.param(
             {"homeassistant_api_proxy": False, "homeassistant": "2027.1.0"},
             "TBD",
-            60,
             True,
             id="core-unreleased",
         ),
         pytest.param(
             {"homeassistant_api_proxy": False},
             "2027.1.0",
-            60,
             True,
             id="no-requirement",
         ),
         pytest.param(
             {"homeassistant_api_proxy": False, "homeassistant": "2026.12.0"},
             "2027.1.0",
-            60,
             True,
             id="requirement-too-low",
         ),
         pytest.param(
             {"homeassistant_api_proxy": False, "homeassistant": "2027.1.0"},
             "2027.1.0",
-            5,
-            True,
-            id="long-slug",
-        ),
-        pytest.param(
-            {"homeassistant_api_proxy": False, "homeassistant": "2027.1.0"},
-            "2027.1.0",
-            60,
             False,
             id="off-proxy",
         ),
@@ -1954,7 +1923,6 @@ def test_homeassistant_api_proxy(
     install_app_ssh: App,
     config: dict[str, Any],
     core_min_version: str,
-    slug_max_length: int,
     expected: bool,
 ) -> None:
     """Test apps leave the proxy only with a Core that binds their socket."""
@@ -1967,12 +1935,9 @@ def test_homeassistant_api_proxy(
         }
     )
 
-    with (
-        patch(
-            "supervisor.homeassistant.const.CORE_APP_SOCKET_MIN_VERSION",
-            AwesomeVersion(core_min_version),
-        ),
-        patch("supervisor.apps.model.SLUG_MAX_LENGTH", slug_max_length),
+    with patch(
+        "supervisor.homeassistant.const.CORE_APP_SOCKET_MIN_VERSION",
+        AwesomeVersion(core_min_version),
     ):
         assert install_app_ssh.homeassistant_api_proxy is expected
 
@@ -2104,21 +2069,45 @@ async def test_start_socket_listen_error(
     run.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("homeassistant_api", "expectation", "run_calls"),
+    [
+        pytest.param(False, nullcontext(), 1, id="no-core-api"),
+        pytest.param(
+            True,
+            pytest.raises(AppSlugTooLongForCoreSocketError),
+            0,
+            id="core-api",
+        ),
+    ],
+)
 @pytest.mark.usefixtures("tmp_supervisor_data", "path_extern")
-async def test_start_long_slug(coresys: CoreSys, install_app_ssh: App) -> None:
-    """Test an app whose slug is over the cap starts without a socket."""
+async def test_start_long_slug(
+    coresys: CoreSys,
+    install_app_ssh: App,
+    homeassistant_api: bool,
+    expectation: AbstractContextManager,
+    run_calls: int,
+) -> None:
+    """Test an app whose slug is over the cap starts without sockets.
+
+    Its Supervisor API falls back to TCP, its Core API has no fallback.
+    """
     install_app_ssh.path_data.mkdir()
     await install_app_ssh.load()
+    install_app_ssh.data["homeassistant_api"] = homeassistant_api
 
     with (
+        expectation,
         patch("supervisor.apps.model.SLUG_MAX_LENGTH", 5),
         patch.object(DockerAPI, "run") as run,
     ):
         await install_app_ssh.start()
 
-    run.assert_called_once()
+    assert run.call_count == run_calls
     coresys.api.sockets.register.assert_not_awaited()
     assert not install_app_ssh.path_run_supervisor.exists()
+    assert not install_app_ssh.path_run_core.exists()
 
 
 @pytest.mark.usefixtures("tmp_supervisor_data", "path_extern")

@@ -9,7 +9,7 @@ from awesomeversion import AwesomeVersion
 import pytest
 
 from supervisor.apps.app import App
-from supervisor.const import SERVER_SOFTWARE
+from supervisor.const import SERVER_SOFTWARE, WEBSESSION_MAX_HEADER_SIZE
 from supervisor.coresys import CoreSys
 from supervisor.docker.const import ContainerState
 from supervisor.docker.monitor import DockerContainerStateEvent
@@ -182,6 +182,10 @@ async def test_unix_session_uses_core_socket_path(coresys: CoreSys):
         )
         assert isinstance(session.cookie_jar, aiohttp.DummyCookieJar)
         assert session.headers[aiohttp.hdrs.USER_AGENT] == SERVER_SOFTWARE
+        # pylint: disable-next=protected-access
+        assert session._max_field_size == WEBSESSION_MAX_HEADER_SIZE
+        # pylint: disable-next=protected-access
+        assert session._max_line_size == WEBSESSION_MAX_HEADER_SIZE
     finally:
         await coresys.homeassistant.api.close()
 
@@ -767,14 +771,21 @@ async def test_connect_websocket_unix(coresys: CoreSys):
     """Test connect_websocket uses WSClient.connect for Unix socket."""
     mock_ws_client = MagicMock()
     with (
-        patch.object(type(coresys.homeassistant.api), "use_unix_socket", True),
+        patch.object(
+            type(coresys.homeassistant.api),
+            "core_socket_path",
+            Path("/run/os/core/core.sock"),
+        ),
         patch(
             "supervisor.homeassistant.api.WSClient.connect",
             new_callable=AsyncMock,
             return_value=mock_ws_client,
         ) as mock_connect,
     ):
-        result = await coresys.homeassistant.api.connect_websocket()
+        try:
+            result = await coresys.homeassistant.api.connect_websocket()
+        finally:
+            await coresys.homeassistant.api.close()
 
     assert result is mock_ws_client
     mock_connect.assert_called_once()
@@ -880,13 +891,12 @@ async def test_connect_websocket_tcp(coresys: CoreSys):
 
 
 @pytest.mark.parametrize(
-    ("core_version", "min_version", "homeassistant_api", "slug_max_length"),
+    ("core_version", "min_version", "homeassistant_api"),
     [
-        pytest.param("2027.1.0", "TBD", True, 60, id="core-unreleased"),
-        pytest.param("2026.12.0", "2027.1.0", True, 60, id="core-too-old"),
-        pytest.param("landingpage", "2027.1.0", True, 60, id="landingpage"),
-        pytest.param("2027.1.0", "2027.1.0", False, 60, id="no-core-api"),
-        pytest.param("2027.1.0", "2027.1.0", True, 5, id="long-slug"),
+        pytest.param("2027.1.0", "TBD", True, id="core-unreleased"),
+        pytest.param("2026.12.0", "2027.1.0", True, id="core-too-old"),
+        pytest.param("landingpage", "2027.1.0", True, id="landingpage"),
+        pytest.param("2027.1.0", "2027.1.0", False, id="no-core-api"),
     ],
 )
 def test_session_for_app_supervisor_own(
@@ -895,18 +905,14 @@ def test_session_for_app_supervisor_own(
     core_version: str,
     min_version: str,
     homeassistant_api: bool,
-    slug_max_length: int,
 ):
     """Test apps' requests use Supervisor's own session without a socket of theirs."""
     coresys.homeassistant.version = AwesomeVersion(core_version)
     install_app_ssh.data["homeassistant_api"] = homeassistant_api
 
-    with (
-        patch(
-            "supervisor.homeassistant.const.CORE_APP_SOCKET_MIN_VERSION",
-            AwesomeVersion(min_version),
-        ),
-        patch("supervisor.apps.model.SLUG_MAX_LENGTH", slug_max_length),
+    with patch(
+        "supervisor.homeassistant.const.CORE_APP_SOCKET_MIN_VERSION",
+        AwesomeVersion(min_version),
     ):
         assert coresys.homeassistant.api.session_for_app(install_app_ssh) is None
 
@@ -929,6 +935,10 @@ async def test_session_for_app(coresys: CoreSys, install_app_ssh: App):
             )
             assert isinstance(session.cookie_jar, aiohttp.DummyCookieJar)
             assert session.headers[aiohttp.hdrs.USER_AGENT] == SERVER_SOFTWARE
+            # pylint: disable-next=protected-access
+            assert session._max_field_size == WEBSESSION_MAX_HEADER_SIZE
+            # pylint: disable-next=protected-access
+            assert session._max_line_size == WEBSESSION_MAX_HEADER_SIZE
             assert api.session_for_app(install_app_ssh) is session
         finally:
             await api.close()

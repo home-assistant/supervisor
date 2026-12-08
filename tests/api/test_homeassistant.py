@@ -955,6 +955,17 @@ async def test_api_core_sockets(
     }
 
 
+async def test_api_core_sockets_long_slug(api_client: TestClient, install_app_ssh: App):
+    """Test apps whose slug is over the cap are left out, they can't start."""
+    install_app_ssh.data["homeassistant_api"] = True
+
+    with patch("supervisor.apps.model.SLUG_MAX_LENGTH", 5):
+        resp = await api_client.get("/core/sockets")
+
+    assert resp.status == 200
+    assert (await resp.json())["data"] == {"sockets": []}
+
+
 async def test_api_core_sockets_core_only(
     app_api_client_with_prefix: tuple[TestClient, str],
 ):

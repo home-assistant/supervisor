@@ -247,7 +247,7 @@ class DockerApp(DockerInterface):
                 PATH_RUN_API / SOCKET_NAME_SUPERVISOR
             ).as_posix()
         # Set even before a Core binds it, clients fall back while the file is absent
-        if self.app.with_core_socket:
+        if self.app.access_homeassistant_api:
             environment[ENV_HOMEASSISTANT_API_SOCKET] = (
                 PATH_RUN_CORE / SOCKET_NAME_CORE
             ).as_posix()
@@ -476,7 +476,7 @@ class DockerApp(DockerInterface):
                     read_only=True,
                 )
             )
-        if self.app.with_core_socket:
+        if self.app.access_homeassistant_api:
             mounts.append(
                 DockerMount(
                     type=MountType.BIND,

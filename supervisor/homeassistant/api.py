@@ -15,7 +15,7 @@ from awesomeversion import AwesomeVersion
 from multidict import MultiMapping
 from yarl import URL
 
-from ..const import SERVER_SOFTWARE, SOCKET_NAME_CORE
+from ..const import SERVER_SOFTWARE, SOCKET_NAME_CORE, WEBSESSION_MAX_HEADER_SIZE
 from ..coresys import CoreSys, CoreSysAttributes
 from ..docker.const import ENV_CORE_API_SOCKET, ContainerState
 from ..docker.monitor import DockerContainerStateEvent
@@ -46,6 +46,19 @@ GET_CORE_STATE_MIN_VERSION: AwesomeVersion = AwesomeVersion("2023.8.0.dev2023072
 # added the endpoint. Requesting it from a dev build without the endpoint
 # fails gracefully (404 -> None).
 HTTP_CONFIG_MIN_VERSION: AwesomeVersion = AwesomeVersion("2026.8.0.dev202607280000")
+
+
+def _unix_session(path: Path) -> aiohttp.ClientSession:
+    """Return a session to Core over a Unix socket."""
+    # Unlike Core's IP over TCP, "localhost" lets a real jar store cookies
+    # from any Core view and replay them on every later request
+    return aiohttp.ClientSession(
+        connector=aiohttp.UnixConnector(path=str(path)),
+        cookie_jar=aiohttp.DummyCookieJar(),
+        headers={hdrs.USER_AGENT: SERVER_SOFTWARE},
+        max_line_size=WEBSESSION_MAX_HEADER_SIZE,
+        max_field_size=WEBSESSION_MAX_HEADER_SIZE,
+    )
 
 
 @dataclass(frozen=True)
@@ -165,17 +178,11 @@ class HomeAssistantAPI(CoreSysAttributes):
         not exist yet (e.g. during Core startup), requests will fail with a
         connection error handled by the caller.
         """
-        if not self.use_unix_socket:
+        if (socket_path := self.core_socket_path) is None:
             return self.sys_websession
 
         if self._unix_session is None or self._unix_session.closed:
-            # Unlike Core's IP over TCP, "localhost" lets a real jar store cookies
-            # from any Core view and replay them on every later request
-            self._unix_session = aiohttp.ClientSession(
-                connector=aiohttp.UnixConnector(path=str(self.core_socket_path)),
-                cookie_jar=aiohttp.DummyCookieJar(),
-                headers={hdrs.USER_AGENT: SERVER_SOFTWARE},
-            )
+            self._unix_session = _unix_session(socket_path)
         return self._unix_session
 
     def session_for_app(self, app: App) -> aiohttp.ClientSession | None:
@@ -185,19 +192,15 @@ class HomeAssistantAPI(CoreSysAttributes):
         session applies then. Never falls back to it once Core does, a missing
         socket fails the request instead.
         """
-        if not app.with_core_socket or not core_binds_app_sockets(
+        if not app.access_homeassistant_api or not core_binds_app_sockets(
             self.sys_homeassistant.version
         ):
             return None
 
         session = self._app_sessions.get(app.slug)
         if session is None or session.closed:
-            session = self._app_sessions[app.slug] = aiohttp.ClientSession(
-                connector=aiohttp.UnixConnector(
-                    path=str(app.path_run_core / SOCKET_NAME_CORE)
-                ),
-                cookie_jar=aiohttp.DummyCookieJar(),
-                headers={hdrs.USER_AGENT: SERVER_SOFTWARE},
+            session = self._app_sessions[app.slug] = _unix_session(
+                app.path_run_core / SOCKET_NAME_CORE
             )
         return session
 

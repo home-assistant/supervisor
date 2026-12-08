@@ -200,6 +200,24 @@ async def test_app_boot_system_error(
     assert coresys.resolution.suggestions == BOOT_FAIL_SUGGESTIONS
 
 
+async def test_app_boot_slug_too_long_for_core_socket(
+    coresys: CoreSys, install_app_ssh: App, capture_exception: Mock
+):
+    """Test boot raises the boot issue for an app that can't get a Core socket."""
+    install_app_ssh.boot = AppBoot.AUTO
+    install_app_ssh.data["homeassistant_api"] = True
+    with (
+        patch("supervisor.apps.model.SLUG_MAX_LENGTH", 5),
+        patch.object(DockerApp, "run") as run,
+    ):
+        await coresys.apps.boot(AppStartup.APPLICATION)
+
+    run.assert_not_called()
+    capture_exception.assert_not_called()
+    assert coresys.resolution.issues == [BOOT_FAIL_ISSUE]
+    assert coresys.resolution.suggestions == BOOT_FAIL_SUGGESTIONS
+
+
 async def test_app_boot_user_error(
     coresys: CoreSys, install_app_ssh: App, capture_exception: Mock
 ):
@@ -1023,7 +1041,9 @@ async def test_restore_new_app_pending_until_done(coresys: CoreSys):
     with (
         patch.object(App, "restore", new=mock_restore),
         patch.object(App, "ingress_panel", new=PropertyMock(return_value=False)),
-        patch.object(App, "with_core_socket", new=PropertyMock(return_value=False)),
+        patch.object(
+            App, "access_homeassistant_api", new=PropertyMock(return_value=False)
+        ),
     ):
         await coresys.apps.restore(TEST_ADDON_SLUG, Mock(spec=SecureTarFile))
 

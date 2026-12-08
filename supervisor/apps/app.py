@@ -90,6 +90,7 @@ from ..exceptions import (
     AppPrePostBackupCommandReturnedError,
     AppsError,
     AppsJobError,
+    AppSlugTooLongForCoreSocketError,
     AppSocketDirsError,
     AppSocketListenError,
     AppStatsTimeoutError,
@@ -127,6 +128,7 @@ from .const import (
     JOB_APP_RESTART_AFTER_PROBLEM,
     OPERATION_INITIATOR_JOBS,
     OPERATION_JOBS,
+    SLUG_MAX_LENGTH,
     WATCHDOG_MAX_ATTEMPTS,
     WATCHDOG_RETRY_SECONDS,
     WATCHDOG_THROTTLE_MAX_CALLS,
@@ -1032,7 +1034,7 @@ class App(AppModel):
         """
         self.path_run_supervisor.mkdir(parents=True, exist_ok=True)
         # Never removed by Supervisor, Core may still listen in there
-        if self.with_core_socket:
+        if self.access_homeassistant_api:
             self.path_run_core.mkdir(parents=True, exist_ok=True)
 
     async def prepare_sockets(self) -> None:
@@ -1632,6 +1634,12 @@ class App(AppModel):
                     self._wait_for_startup()
                 )
             return self._wait_for_startup_task
+
+        # Unlike its Supervisor socket, Core API access has no TCP fallback
+        if self.slug_too_long_for_socket and self.access_homeassistant_api:
+            raise AppSlugTooLongForCoreSocketError(
+                _LOGGER.error, app=self, max_length=SLUG_MAX_LENGTH
+            )
 
         # Access Token, the socket identifies an app off TCP so a token issued
         # before must stop working

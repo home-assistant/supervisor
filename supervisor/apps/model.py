@@ -514,12 +514,6 @@ class AppModel(JobGroup, ABC):
         return self.data.get(ATTR_SUPERVISOR_API_TCP, SUPERVISOR_API_TCP_DEFAULT)
 
     @property
-    def with_core_socket(self) -> bool:
-        """Return True if Core listens on a socket of this app's own."""
-        # Apps with a long slug keep reaching Core through the proxy
-        return self.access_homeassistant_api and not self.slug_too_long_for_socket
-
-    @property
     def homeassistant_api_role(self) -> HomeAssistantAPIRole | None:
         """Return the Core API access level of the app, None without access."""
         # Every app with Core API access has been an admin through the proxy
@@ -530,9 +524,7 @@ class AppModel(JobGroup, ABC):
         """Return True if the app reaches the Core API through Supervisor's proxy."""
         if not self.access_homeassistant_api:
             return False
-        if not self.with_core_socket or self.data.get(
-            ATTR_HOMEASSISTANT_API_PROXY, HOMEASSISTANT_API_PROXY_DEFAULT
-        ):
+        if self.data.get(ATTR_HOMEASSISTANT_API_PROXY, HOMEASSISTANT_API_PROXY_DEFAULT):
             return True
         # Only a Core that binds the app's socket can take over from the proxy
         return not core_binds_app_sockets(self.homeassistant_version)

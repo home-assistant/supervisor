@@ -74,7 +74,12 @@ class AppManager(CoreSysAttributes):
     @property
     def with_core_socket(self) -> list[App]:
         """Return installed apps Core listens on a socket for."""
-        return [app for app in self.installed if app.with_core_socket]
+        # Apps with a long slug can't start with Core API access
+        return [
+            app
+            for app in self.installed
+            if app.access_homeassistant_api and not app.slug_too_long_for_socket
+        ]
 
     def _core_socket_listing(self) -> dict[str, tuple[str, str | None]]:
         """Return what Core's app socket listing shows of each app."""

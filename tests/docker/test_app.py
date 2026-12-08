@@ -194,7 +194,7 @@ def test_supervisor_socket_long_slug(
             id="off-proxy",
         ),
         pytest.param({}, 60, False, id="no-core-api"),
-        pytest.param({"homeassistant_api": True}, 5, False, id="long-slug"),
+        pytest.param({"homeassistant_api": True}, 5, True, id="long-slug"),
     ],
 )
 @pytest.mark.usefixtures("path_extern")
@@ -205,7 +205,11 @@ def test_core_socket(
     slug_max_length: int,
     expected: bool,
 ):
-    """Test apps with Core API access get the folder Core listens in read-only."""
+    """Test apps with Core API access get the folder Core listens in read-only.
+
+    Apps whose slug is over the cap get it too: Core fails to listen there, so
+    their Core API calls fail, but they still start.
+    """
     config = load_json_fixture("basic-app-config.json") | app_config
     docker_app = get_docker_app(coresys, addonsdata_system, config)
     core_socket_mount = DockerMount(
