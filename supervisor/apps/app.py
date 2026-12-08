@@ -2231,13 +2231,17 @@ class App(AppModel):
                 _LOGGER.error("Watchdog restart of app %s failed!", name)
                 await async_capture_exception(err)
                 if attempts >= WATCHDOG_MAX_ATTEMPTS:
+                    self._watchdog_event_pending = False
                     try:
                         state = await self.instance.current_state()
                     except DockerError:
                         state = ContainerState.UNKNOWN
+                    if state in _WATCHDOG_OK_STATES:
+                        if self._watchdog_event_pending:
+                            continue
+                        return
                     if (
-                        state in _WATCHDOG_OK_STATES
-                        or self.sys_apps.get_local_only(self.slug) is not self
+                        self.sys_apps.get_local_only(self.slug) is not self
                         or not self.watchdog
                         or self._manual_stop
                     ):
@@ -2302,13 +2306,19 @@ class App(AppModel):
             try:
                 await self._restart_after_problem()
             except AppsJobError:
-                try:
-                    state = await self.instance.current_state()
-                except DockerError:
-                    state = event.state
+                while True:
+                    self._watchdog_event_pending = False
+                    try:
+                        state = await self.instance.current_state()
+                    except DockerError:
+                        state = event.state
+                    if state in _WATCHDOG_OK_STATES:
+                        if self._watchdog_event_pending:
+                            continue
+                        return
+                    break
                 if (
-                    state in _WATCHDOG_OK_STATES
-                    or self.sys_apps.get_local_only(self.slug) is not self
+                    self.sys_apps.get_local_only(self.slug) is not self
                     or not self.watchdog
                     or self._manual_stop
                 ):

@@ -1605,6 +1605,142 @@ async def test_watchdog_final_attempt_error_skips_issue_if_recovered(
     assert coresys.resolution.suggestions == []
 
 
+async def test_watchdog_final_attempt_error_rechecks_pending_event(
+    coresys: CoreSys, install_app_ssh: App, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test final attempt error re-checks if a crash arrived during state check."""
+    with patch.object(DockerApp, "attach"):
+        await install_app_ssh.load()
+
+    install_app_ssh.watchdog = True
+    install_app_ssh._manual_stop = False  # pylint: disable=protected-access
+
+    async def return_state(state: ContainerState) -> ContainerState:
+        return state
+
+    async def return_running_with_pending_crash() -> ContainerState:
+        await _fire_test_event(
+            coresys,
+            f"app_{TEST_ADDON_SLUG}",
+            ContainerState.FAILED,
+            exit_code=1,
+        )
+        return ContainerState.RUNNING
+
+    handlers = iter(
+        [
+            lambda: return_state(ContainerState.FAILED),
+            *[
+                lambda: return_state(ContainerState.UNKNOWN)
+                for _ in range(WATCHDOG_MAX_ATTEMPTS * 2 - 2)
+            ],
+            return_running_with_pending_crash,
+            lambda: return_state(ContainerState.FAILED),
+        ]
+    )
+
+    async def mock_current_state() -> ContainerState:
+        return await next(handlers)()
+
+    with (
+        patch.object(App, "start", side_effect=AppsError("fail")),
+        patch.object(DockerApp, "current_state", side_effect=mock_current_state),
+        patch.object(DockerApp, "stop"),
+        patch("supervisor.apps.app.asyncio.sleep"),
+        patch("supervisor.apps.app.async_capture_exception"),
+    ):
+        caplog.clear()
+        await _fire_test_event(
+            coresys,
+            f"app_{TEST_ADDON_SLUG}",
+            ContainerState.FAILED,
+            exit_code=1,
+        )
+
+    assert (
+        f"still {ContainerState.FAILED} after {WATCHDOG_MAX_ATTEMPTS} attempts"
+        in caplog.text
+    )
+    assert coresys.resolution.issues == [_WATCHDOG_FAILED_ISSUE]
+    assert coresys.resolution.suggestions == [_WATCHDOG_START_SUGGESTION]
+
+
+async def test_watchdog_rate_limit_rechecks_pending_event(
+    coresys: CoreSys, install_app_ssh: App, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test rate limit re-checks if a crash arrived during state check."""
+    with patch.object(DockerApp, "attach"):
+        await install_app_ssh.load()
+
+    install_app_ssh.watchdog = True
+    install_app_ssh._manual_stop = False  # pylint: disable=protected-access
+
+    done_task = asyncio.get_running_loop().create_future()
+    done_task.set_result(None)
+
+    async def mock_start(*args: Any, **kwargs: Any) -> asyncio.Future[None]:
+        await _fire_test_event(
+            coresys, f"app_{TEST_ADDON_SLUG}", ContainerState.RUNNING
+        )
+        return done_task
+
+    async def return_state(state: ContainerState) -> ContainerState:
+        return state
+
+    async def return_running_with_pending_crash() -> ContainerState:
+        await _fire_test_event(
+            coresys,
+            f"app_{TEST_ADDON_SLUG}",
+            ContainerState.FAILED,
+            exit_code=1,
+        )
+        return ContainerState.RUNNING
+
+    handlers = iter(
+        [
+            *[
+                handler
+                for _ in range(WATCHDOG_THROTTLE_MAX_CALLS)
+                for handler in (
+                    lambda: return_state(ContainerState.FAILED),
+                    lambda: return_state(ContainerState.RUNNING),
+                )
+            ],
+            return_running_with_pending_crash,
+            lambda: return_state(ContainerState.FAILED),
+        ]
+    )
+
+    async def mock_current_state() -> ContainerState:
+        return await next(handlers)()
+
+    with (
+        patch.object(App, "start", new=mock_start),
+        patch.object(DockerApp, "current_state", side_effect=mock_current_state),
+        patch.object(DockerApp, "stop"),
+        patch("supervisor.apps.app.asyncio.sleep"),
+    ):
+        for _ in range(WATCHDOG_THROTTLE_MAX_CALLS):
+            await _fire_test_event(
+                coresys,
+                f"app_{TEST_ADDON_SLUG}",
+                ContainerState.FAILED,
+                exit_code=1,
+            )
+
+        caplog.clear()
+        await _fire_test_event(
+            coresys,
+            f"app_{TEST_ADDON_SLUG}",
+            ContainerState.FAILED,
+            exit_code=1,
+        )
+
+    assert f"Watchdog rate limit exceeded for app {install_app_ssh.name}" in caplog.text
+    assert coresys.resolution.issues == [_WATCHDOG_FAILED_ISSUE]
+    assert coresys.resolution.suggestions == [_WATCHDOG_START_SUGGESTION]
+
+
 @pytest.mark.parametrize(
     ("dismiss_watchdog_issue", "expected_issues", "expected_suggestions"),
     [
