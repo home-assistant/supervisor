@@ -23,8 +23,10 @@ from supervisor.docker.const import ContainerState
 from supervisor.docker.interface import DockerInterface
 from supervisor.docker.manager import CommandReturn, DockerAPI
 from supervisor.docker.monitor import DockerContainerStateEvent
-from supervisor.exceptions import HassioError
+from supervisor.exceptions import DockerError, HassioError
 from supervisor.host.const import LogFormatter
+from supervisor.resolution.const import ContextType, IssueType, SuggestionType
+from supervisor.resolution.data import Issue, Suggestion
 from supervisor.store.repository import Repository
 from supervisor.utils.json import json_dumps
 
@@ -1083,3 +1085,57 @@ async def test_api_app_logs_format_override(
     journal_logs_reader.assert_called_once_with(
         ANY, formatter, False, tz=coresys.timezone_tzinfo
     )
+
+
+@pytest.mark.parametrize(
+    (
+        "stop_side_effect",
+        "expected_status",
+        "expected_issues",
+        "expected_suggestions",
+    ),
+    [
+        pytest.param(None, 200, [], [], id="success"),
+        pytest.param(
+            DockerError("boom"),
+            500,
+            [
+                Issue(
+                    IssueType.WATCHDOG_RESTART_FAILED,
+                    ContextType.ADDON,
+                    reference=TEST_ADDON_SLUG,
+                )
+            ],
+            [
+                Suggestion(
+                    SuggestionType.EXECUTE_START,
+                    ContextType.ADDON,
+                    reference=TEST_ADDON_SLUG,
+                )
+            ],
+            id="docker_error",
+        ),
+    ],
+)
+async def test_api_app_stop_watchdog_issue(
+    app_api_client_with_root: tuple[TestClient, str],
+    coresys: CoreSys,
+    install_app_ssh: App,
+    stop_side_effect: Exception | None,
+    expected_status: int,
+    expected_issues: list[Issue],
+    expected_suggestions: list[Suggestion],
+) -> None:
+    """Test API app stop dismisses the watchdog failed issue only on success."""
+    client, root = app_api_client_with_root
+    coresys.resolution.add_issue(
+        install_app_ssh.watchdog_restart_failed_issue,
+        suggestions=[SuggestionType.EXECUTE_START],
+    )
+
+    with patch.object(DockerInterface, "stop", side_effect=stop_side_effect):
+        resp = await client.post(f"{root}/local_ssh/stop")
+
+    assert resp.status == expected_status
+    assert coresys.resolution.issues == expected_issues
+    assert coresys.resolution.suggestions == expected_suggestions

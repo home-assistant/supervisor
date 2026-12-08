@@ -1,6 +1,5 @@
 """Test fixup app execute start."""
 
-from contextlib import AbstractContextManager, nullcontext
 from unittest.mock import patch
 
 import pytest
@@ -27,14 +26,17 @@ EXECUTE_START_SUGGESTION = Suggestion(
 
 
 @pytest.mark.parametrize(
-    "issue",
+    ("issue", "state"),
     [
-        pytest.param(BOOT_FAIL_ISSUE, id="boot_fail"),
-        pytest.param(WATCHDOG_RESTART_FAILED_ISSUE, id="watchdog_restart_failed"),
+        pytest.param(BOOT_FAIL_ISSUE, AppState.STARTED, id="boot_fail_started"),
+        pytest.param(BOOT_FAIL_ISSUE, AppState.STARTUP, id="boot_fail_startup"),
+        pytest.param(BOOT_FAIL_ISSUE, AppState.STOPPED, id="boot_fail_stopped"),
+        pytest.param(
+            WATCHDOG_RESTART_FAILED_ISSUE,
+            AppState.STARTED,
+            id="watchdog_restart_failed_started",
+        ),
     ],
-)
-@pytest.mark.parametrize(
-    "state", [AppState.STARTED, AppState.STARTUP, AppState.STOPPED]
 )
 @pytest.mark.usefixtures("path_extern")
 async def test_fixup(
@@ -94,17 +96,35 @@ async def test_fixup_start_error(coresys: CoreSys, install_app_ssh: App, issue: 
 
 
 @pytest.mark.parametrize(
-    "issue",
+    ("issue", "state"),
     [
-        pytest.param(BOOT_FAIL_ISSUE, id="boot_fail"),
-        pytest.param(WATCHDOG_RESTART_FAILED_ISSUE, id="watchdog_restart_failed"),
-    ],
-)
-@pytest.mark.parametrize(
-    "state",
-    [
-        pytest.param(AppState.ERROR, id="error"),
-        pytest.param(AppState.UNKNOWN, id="unknown"),
+        pytest.param(BOOT_FAIL_ISSUE, AppState.ERROR, id="boot_fail_error"),
+        pytest.param(BOOT_FAIL_ISSUE, AppState.UNKNOWN, id="boot_fail_unknown"),
+        pytest.param(
+            WATCHDOG_RESTART_FAILED_ISSUE,
+            AppState.ERROR,
+            id="watchdog_restart_failed_error",
+        ),
+        pytest.param(
+            WATCHDOG_RESTART_FAILED_ISSUE,
+            AppState.UNKNOWN,
+            id="watchdog_restart_failed_unknown",
+        ),
+        pytest.param(
+            WATCHDOG_RESTART_FAILED_ISSUE,
+            AppState.STARTUP,
+            id="watchdog_restart_failed_startup",
+        ),
+        pytest.param(
+            WATCHDOG_RESTART_FAILED_ISSUE,
+            AppState.STOPPED,
+            id="watchdog_restart_failed_stopped",
+        ),
+        pytest.param(
+            WATCHDOG_RESTART_FAILED_ISSUE,
+            AppState.STOPPING,
+            id="watchdog_restart_failed_stopping",
+        ),
     ],
 )
 @pytest.mark.usefixtures("path_extern")
@@ -138,35 +158,11 @@ async def test_fixup_wait_start_failure(
     assert EXECUTE_START_SUGGESTION in coresys.resolution.suggestions
 
 
-@pytest.mark.parametrize(
-    ("issue", "expectation", "expected_issues", "expected_suggestions"),
-    [
-        pytest.param(
-            WATCHDOG_RESTART_FAILED_ISSUE,
-            pytest.raises(AppsError),
-            [WATCHDOG_RESTART_FAILED_ISSUE],
-            [EXECUTE_START_SUGGESTION],
-            id="watchdog_restart_failed",
-        ),
-        pytest.param(
-            BOOT_FAIL_ISSUE,
-            nullcontext(),
-            [],
-            [],
-            id="boot_fail",
-        ),
-    ],
-)
 @pytest.mark.usefixtures("path_extern")
-async def test_fixup_wait_start_unhealthy(
-    coresys: CoreSys,
-    install_app_ssh: App,
-    issue: Issue,
-    expectation: AbstractContextManager[object],
-    expected_issues: list[Issue],
-    expected_suggestions: list[Suggestion],
+async def test_fixup_wait_start_unhealthy_watchdog_fails(
+    coresys: CoreSys, install_app_ssh: App
 ):
-    """Test fixup behavior when app ends startup unhealthy."""
+    """Test fixup fails when app ends startup unhealthy for watchdog issue."""
     force_app_state(install_app_ssh, AppState.UNKNOWN)
     app_execute_start = FixupAppExecuteStart(coresys)
 
@@ -174,7 +170,7 @@ async def test_fixup_wait_start_unhealthy(
         install_app_ssh._update_state(container_state=ContainerState.UNHEALTHY)  # pylint: disable=protected-access
 
     coresys.resolution.add_issue(
-        issue,
+        WATCHDOG_RESTART_FAILED_ISSUE,
         suggestions=[SuggestionType.EXECUTE_START],
     )
     with (
@@ -182,12 +178,39 @@ async def test_fixup_wait_start_unhealthy(
         patch.object(App, "_wait_for_startup", new=mock_start),
         patch.object(App, "write_options"),
     ):
-        with expectation:
+        with pytest.raises(AppsError):
             await app_execute_start()
         run.assert_called_once()
 
-    assert coresys.resolution.issues == expected_issues
-    assert coresys.resolution.suggestions == expected_suggestions
+    assert coresys.resolution.issues == [WATCHDOG_RESTART_FAILED_ISSUE]
+    assert coresys.resolution.suggestions == [EXECUTE_START_SUGGESTION]
+
+
+@pytest.mark.usefixtures("path_extern")
+async def test_fixup_wait_start_unhealthy_boot_fail_succeeds(
+    coresys: CoreSys, install_app_ssh: App
+):
+    """Test fixup succeeds when app ends startup unhealthy for boot fail issue."""
+    force_app_state(install_app_ssh, AppState.UNKNOWN)
+    app_execute_start = FixupAppExecuteStart(coresys)
+
+    async def mock_start(*args, **kwargs):
+        install_app_ssh._update_state(container_state=ContainerState.UNHEALTHY)  # pylint: disable=protected-access
+
+    coresys.resolution.add_issue(
+        BOOT_FAIL_ISSUE,
+        suggestions=[SuggestionType.EXECUTE_START],
+    )
+    with (
+        patch.object(DockerApp, "run") as run,
+        patch.object(App, "_wait_for_startup", new=mock_start),
+        patch.object(App, "write_options"),
+    ):
+        await app_execute_start()
+        run.assert_called_once()
+
+    assert not coresys.resolution.issues
+    assert not coresys.resolution.suggestions
 
 
 @pytest.mark.parametrize(
@@ -211,6 +234,35 @@ async def test_fixup_no_app(coresys: CoreSys, issue: Issue):
     ):
         await app_execute_start()
         run.assert_not_called()
+
+    assert not coresys.resolution.issues
+    assert not coresys.resolution.suggestions
+
+
+@pytest.mark.usefixtures("path_extern")
+async def test_fixup_wait_start_watchdog_auto_dismissed_then_stopped(
+    coresys: CoreSys, install_app_ssh: App
+):
+    """Test fixup still fails if watchdog issue cleared mid-start before stopping."""
+    force_app_state(install_app_ssh, AppState.UNKNOWN)
+    app_execute_start = FixupAppExecuteStart(coresys)
+
+    async def mock_start(*args, **kwargs):
+        install_app_ssh._update_state(container_state=ContainerState.RUNNING)  # pylint: disable=protected-access
+        install_app_ssh._update_state(container_state=ContainerState.STOPPED)  # pylint: disable=protected-access
+
+    coresys.resolution.add_issue(
+        WATCHDOG_RESTART_FAILED_ISSUE,
+        suggestions=[SuggestionType.EXECUTE_START],
+    )
+    with (
+        patch.object(DockerApp, "run") as run,
+        patch.object(App, "_wait_for_startup", new=mock_start),
+        patch.object(App, "write_options"),
+    ):
+        with pytest.raises(AppsError):
+            await app_execute_start()
+        run.assert_called_once()
 
     assert not coresys.resolution.issues
     assert not coresys.resolution.suggestions

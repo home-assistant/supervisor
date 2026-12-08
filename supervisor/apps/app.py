@@ -183,6 +183,14 @@ _RUNNING_CONTAINER_STATES = frozenset(
     }
 )
 
+_WATCHDOG_OK_STATES = frozenset(
+    {
+        ContainerState.RUNNING,
+        ContainerState.HEALTHY,
+        ContainerState.STARTING,
+    }
+)
+
 
 class App(AppModel):
     """Hold data for app inside Supervisor."""
@@ -1688,16 +1696,17 @@ class App(AppModel):
         on_condition=AppsJobError,
         concurrency=JobConcurrency.GROUP_REJECT,
     )
-    async def stop(self) -> None:
+    async def stop(self, *, dismiss_watchdog_issue: bool = False) -> None:
         """Stop app."""
         self._manual_stop = True
-        self._dismiss_watchdog_restart_failed_issue()
         try:
             await self.instance.stop()
         except DockerError as err:
             _LOGGER.error("Could not stop container for app %s: %s", self.slug, err)
             self._update_state(operation_error=True)
             raise AppUnknownError(app=self.slug) from err
+        if dismiss_watchdog_issue:
+            self._dismiss_watchdog_restart_failed_issue()
 
     @Job(
         name=AppOperation.RESTARTING.job_name,
@@ -2143,11 +2152,7 @@ class App(AppModel):
         while True:
             self._watchdog_event_pending = False
             state = await self.instance.current_state()
-            if state in (
-                ContainerState.RUNNING,
-                ContainerState.HEALTHY,
-                ContainerState.STARTING,
-            ):
+            if state in _WATCHDOG_OK_STATES:
                 if self._watchdog_event_pending:
                     continue
                 return
@@ -2226,12 +2231,25 @@ class App(AppModel):
                 _LOGGER.error("Watchdog restart of app %s failed!", name)
                 await async_capture_exception(err)
                 if attempts >= WATCHDOG_MAX_ATTEMPTS:
+                    try:
+                        state = await self.instance.current_state()
+                    except DockerError:
+                        state = ContainerState.UNKNOWN
+                    if (
+                        state in _WATCHDOG_OK_STATES
+                        or self.sys_apps.get_local_only(self.slug) is not self
+                        or not self.watchdog
+                        or self._manual_stop
+                    ):
+                        return
                     _LOGGER.critical(
                         "Watchdog cannot restart app %s, failed all %s attempts",
                         name,
                         attempts,
                     )
-                    self._create_watchdog_restart_failed_issue()
+                    self._create_watchdog_restart_failed_issue(
+                        suggest_start=state != ContainerState.UNHEALTHY
+                    )
                     return
 
     async def container_state_changed(self, event: DockerContainerStateEvent) -> None:
@@ -2284,12 +2302,23 @@ class App(AppModel):
             try:
                 await self._restart_after_problem()
             except AppsJobError:
+                try:
+                    state = await self.instance.current_state()
+                except DockerError:
+                    state = event.state
+                if (
+                    state in _WATCHDOG_OK_STATES
+                    or self.sys_apps.get_local_only(self.slug) is not self
+                    or not self.watchdog
+                    or self._manual_stop
+                ):
+                    return
                 _LOGGER.error(
                     "Watchdog rate limit exceeded for app %s",
                     self.name,
                 )
                 self._create_watchdog_restart_failed_issue(
-                    suggest_start=event.state != ContainerState.UNHEALTHY
+                    suggest_start=state != ContainerState.UNHEALTHY
                 )
             finally:
                 self._watchdog_restarting = False
