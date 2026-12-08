@@ -2019,6 +2019,8 @@ class App(AppModel):
             await self.sys_apps.data.restore(
                 self.slug, data[ATTR_USER], data[ATTR_SYSTEM], restore_image
             )
+            if not self.watchdog or data[ATTR_STATE] != AppState.STARTED:
+                self._dismiss_watchdog_restart_failed_issue()
 
             # Stop it first if its running
             if await self.instance.is_running():
@@ -2105,15 +2107,20 @@ class App(AppModel):
         _LOGGER.info("Finished restore for app %s", self.slug)
         return wait_for_start
 
+    def _watchdog_wanted(self) -> bool:
+        """Return True if watchdog should still manage this app."""
+        # Check uninstall first; the other checks read the app's stored data.
+        return (
+            self.sys_apps.get_local_only(self.slug) is self
+            and self.watchdog
+            and not self._manual_stop
+        )
+
     def _create_watchdog_restart_failed_issue(
         self, *, suggest_start: bool = True
     ) -> None:
         """Create issue when watchdog stops trying to restart app."""
-        if (
-            self.sys_apps.get_local_only(self.slug) is not self
-            or not self.watchdog
-            or self._manual_stop
-        ):
+        if not self._watchdog_wanted():
             return
         self.sys_resolution.add_issue(
             self._watchdog_restart_failed_issue,
@@ -2157,13 +2164,7 @@ class App(AppModel):
                     continue
                 return
 
-            # Uninstalled, watchdog turned off or stopped by the user. Uninstalled
-            # first, the other checks need the app's stored data.
-            if (
-                self.sys_apps.get_local_only(self.slug) is not self
-                or not self.watchdog
-                or self._manual_stop
-            ):
+            if not self._watchdog_wanted():
                 return
 
             # An uninstall during the restart drops the data the name is read from
@@ -2240,11 +2241,7 @@ class App(AppModel):
                         if self._watchdog_event_pending:
                             continue
                         return
-                    if (
-                        self.sys_apps.get_local_only(self.slug) is not self
-                        or not self.watchdog
-                        or self._manual_stop
-                    ):
+                    if not self._watchdog_wanted():
                         return
                     _LOGGER.critical(
                         "Watchdog cannot restart app %s, failed all %s attempts",
@@ -2317,11 +2314,7 @@ class App(AppModel):
                             continue
                         return
                     break
-                if (
-                    self.sys_apps.get_local_only(self.slug) is not self
-                    or not self.watchdog
-                    or self._manual_stop
-                ):
+                if not self._watchdog_wanted():
                     return
                 _LOGGER.error(
                     "Watchdog rate limit exceeded for app %s",

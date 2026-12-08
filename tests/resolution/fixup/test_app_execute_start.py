@@ -1,5 +1,6 @@
 """Test fixup app execute start."""
 
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -47,7 +48,7 @@ async def test_fixup(
     app_execute_start = FixupAppExecuteStart(coresys)
     assert app_execute_start.auto is False
 
-    async def mock_start(*args, **kwargs):
+    async def mock_start(*args: Any, **kwargs: Any) -> None:
         force_app_state(install_app_ssh, state)
 
     coresys.resolution.add_issue(
@@ -138,7 +139,7 @@ async def test_fixup_wait_start_failure(
     force_app_state(install_app_ssh, AppState.UNKNOWN)
     app_execute_start = FixupAppExecuteStart(coresys)
 
-    async def mock_start(*args, **kwargs):
+    async def mock_start(*args: Any, **kwargs: Any) -> None:
         force_app_state(install_app_ssh, state)
 
     coresys.resolution.add_issue(
@@ -166,7 +167,7 @@ async def test_fixup_wait_start_unhealthy_watchdog_fails(
     force_app_state(install_app_ssh, AppState.UNKNOWN)
     app_execute_start = FixupAppExecuteStart(coresys)
 
-    async def mock_start(*args, **kwargs):
+    async def mock_start(*args: Any, **kwargs: Any) -> None:
         install_app_ssh._update_state(container_state=ContainerState.UNHEALTHY)  # pylint: disable=protected-access
 
     coresys.resolution.add_issue(
@@ -194,7 +195,7 @@ async def test_fixup_wait_start_unhealthy_boot_fail_succeeds(
     force_app_state(install_app_ssh, AppState.UNKNOWN)
     app_execute_start = FixupAppExecuteStart(coresys)
 
-    async def mock_start(*args, **kwargs):
+    async def mock_start(*args: Any, **kwargs: Any) -> None:
         install_app_ssh._update_state(container_state=ContainerState.UNHEALTHY)  # pylint: disable=protected-access
 
     coresys.resolution.add_issue(
@@ -247,7 +248,7 @@ async def test_fixup_wait_start_watchdog_auto_dismissed_then_stopped(
     force_app_state(install_app_ssh, AppState.UNKNOWN)
     app_execute_start = FixupAppExecuteStart(coresys)
 
-    async def mock_start(*args, **kwargs):
+    async def mock_start(*args: Any, **kwargs: Any) -> None:
         install_app_ssh._update_state(container_state=ContainerState.RUNNING)  # pylint: disable=protected-access
         install_app_ssh._update_state(container_state=ContainerState.STOPPED)  # pylint: disable=protected-access
 
