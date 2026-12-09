@@ -4,7 +4,7 @@
   "pids_stats": { "current": 29, "limit": 4234 },
   "blkio_stats": {
     "io_service_bytes_recursive": [
-      { "major": 179, "minor": 0, "op": "read", "value": 0 },
+      { "major": 179, "minor": 0, "op": "read", "value": 2584576 },
       { "major": 179, "minor": 0, "op": "write", "value": 413696 }
     ],
     "io_serviced_recursive": null,
