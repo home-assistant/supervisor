@@ -9,6 +9,7 @@ from aiohttp.test_utils import TestClient
 from awesomeversion import AwesomeVersion
 import pytest
 
+from supervisor.apps.app import App
 from supervisor.backups.manager import BackupManager
 from supervisor.const import DNS_SUFFIX, CoreState
 from supervisor.coresys import CoreSys
@@ -927,3 +928,50 @@ async def test_update_stopped_core_cleans_up_old_image(
         old_image="ghcr.io/home-assistant/qemux86-64-homeassistant"
     )
     assert coresys.homeassistant.version == AwesomeVersion("2026.11.3")
+
+
+async def test_api_core_sockets(
+    api_client_with_prefix: tuple[TestClient, str],
+    install_app_ssh: App,
+    install_app_example: App,
+):
+    """Test Core gets the sockets to listen on for apps with Core API access."""
+    client, prefix = api_client_with_prefix
+    install_app_ssh.data["homeassistant_api"] = True
+    install_app_example.data["homeassistant_api"] = False
+
+    resp = await client.get(f"{prefix}/core/sockets")
+
+    assert resp.status == 200
+    assert (await resp.json())["data"] == {
+        "sockets": [
+            {
+                "slug": "local_ssh",
+                "name": "Terminal & SSH",
+                "path": "/run/supervisor/core/apps/local_ssh/core.sock",
+                "role": "admin",
+            }
+        ]
+    }
+
+
+async def test_api_core_sockets_long_slug(api_client: TestClient, install_app_ssh: App):
+    """Test apps whose slug is over the cap are left out, they can't start."""
+    install_app_ssh.data["homeassistant_api"] = True
+
+    with patch("supervisor.apps.model.SLUG_MAX_LENGTH", 5):
+        resp = await api_client.get("/core/sockets")
+
+    assert resp.status == 200
+    assert (await resp.json())["data"] == {"sockets": []}
+
+
+async def test_api_core_sockets_core_only(
+    app_api_client_with_prefix: tuple[TestClient, str],
+):
+    """Test only Core may list the app sockets."""
+    client, prefix = app_api_client_with_prefix
+
+    resp = await client.get(f"{prefix}/core/sockets")
+
+    assert resp.status == 401

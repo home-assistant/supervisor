@@ -1083,3 +1083,31 @@ async def test_api_app_logs_format_override(
     journal_logs_reader.assert_called_once_with(
         ANY, formatter, False, tz=coresys.timezone_tzinfo
     )
+
+
+async def test_app_start_slug_too_long_for_core_socket(
+    api_client: TestClient, install_app_ssh: App
+):
+    """Test an app with Core API access and a slug over the cap can't start."""
+    install_app_ssh.data["homeassistant_api"] = True
+
+    with (
+        patch("supervisor.apps.model.SLUG_MAX_LENGTH", 5),
+        patch.object(DockerAPI, "run") as run,
+    ):
+        resp = await api_client.post("/addons/local_ssh/start")
+
+    assert resp.status == 400
+    body = await resp.json()
+    assert body["error_key"] == "app_slug_too_long_for_core_socket_error"
+    assert body["message"] == (
+        "App Terminal & SSH can't start: its slug is longer than 60 characters, too "
+        "long for its Home Assistant API socket. Please report this to the app "
+        "developer"
+    )
+    assert body["extra_fields"] == {
+        "app": "Terminal & SSH",
+        "slug": "local_ssh",
+        "max_length": 60,
+    }
+    run.assert_not_called()
