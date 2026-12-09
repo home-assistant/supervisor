@@ -454,8 +454,7 @@ class AppManager(CoreSysAttributes):
                 self.local[slug] = app
         finally:
             self.pending.pop(slug, None)
-
-        self.check_core_sockets_changed()
+            self.check_core_sockets_changed()
 
         # Update ingress
         if had_ingress != app.ingress_panel:

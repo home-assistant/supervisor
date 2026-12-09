@@ -1120,6 +1120,29 @@ async def test_check_core_sockets_changed(
     )
 
 
+async def test_restore_failed_core_sockets_changed(
+    coresys: CoreSys, install_app_ssh: App, ha_ws_client: AsyncMock
+):
+    """Test a restore that fails after replacing the config still tells Core."""
+    coresys.hardware.disk.get_disk_free_space = lambda x: 5000
+    coresys.apps.check_core_sockets_changed()
+    await asyncio.sleep(0)
+    ha_ws_client.async_send_command.reset_mock()
+
+    async def mock_restore(app: App, tar_file: SecureTarFile) -> None:
+        _drop_core_api(app)
+        raise AppsError("Restore failed")
+
+    with (
+        pytest.raises(AppsError),
+        patch.object(App, "restore", new=mock_restore),
+    ):
+        await coresys.apps.restore(TEST_ADDON_SLUG, Mock(spec=SecureTarFile))
+    await asyncio.sleep(0)
+
+    assert CORE_SOCKETS_CHANGED in ha_ws_client.async_send_command.call_args_list
+
+
 @pytest.mark.parametrize(
     ("store_config", "notified"),
     [

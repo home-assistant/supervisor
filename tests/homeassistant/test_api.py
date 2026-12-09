@@ -891,12 +891,11 @@ async def test_connect_websocket_tcp(coresys: CoreSys):
 
 
 @pytest.mark.parametrize(
-    ("core_version", "min_version", "homeassistant_api"),
+    ("core_version", "min_version"),
     [
-        pytest.param("2027.1.0", "TBD", True, id="core-unreleased"),
-        pytest.param("2026.12.0", "2027.1.0", True, id="core-too-old"),
-        pytest.param("landingpage", "2027.1.0", True, id="landingpage"),
-        pytest.param("2027.1.0", "2027.1.0", False, id="no-core-api"),
+        pytest.param("2027.1.0", "TBD", id="core-unreleased"),
+        pytest.param("2026.12.0", "2027.1.0", id="core-too-old"),
+        pytest.param("landingpage", "2027.1.0", id="landingpage"),
     ],
 )
 def test_session_for_app_supervisor_own(
@@ -904,11 +903,9 @@ def test_session_for_app_supervisor_own(
     install_app_ssh: App,
     core_version: str,
     min_version: str,
-    homeassistant_api: bool,
 ):
-    """Test apps' requests use Supervisor's own session without a socket of theirs."""
+    """Test apps' requests use Supervisor's own session below the version gate."""
     coresys.homeassistant.version = AwesomeVersion(core_version)
-    install_app_ssh.data["homeassistant_api"] = homeassistant_api
 
     with patch(
         "supervisor.homeassistant.const.CORE_APP_SOCKET_MIN_VERSION",
@@ -917,10 +914,21 @@ def test_session_for_app_supervisor_own(
         assert coresys.homeassistant.api.session_for_app(install_app_ssh) is None
 
 
+@pytest.mark.parametrize(
+    "homeassistant_api",
+    [
+        pytest.param(True, id="core-api"),
+        # Access revoked after the proxy checked it, e.g. by a restore
+        pytest.param(False, id="core-api-revoked"),
+    ],
+)
 @pytest.mark.usefixtures("tmp_run_dir")
-async def test_session_for_app(coresys: CoreSys, install_app_ssh: App):
+async def test_session_for_app(
+    coresys: CoreSys, install_app_ssh: App, homeassistant_api: bool
+):
     """Test an app's requests use a session on its own socket once Core binds it."""
     coresys.homeassistant.version = AwesomeVersion("2027.1.0")
+    install_app_ssh.data["homeassistant_api"] = homeassistant_api
     api = coresys.homeassistant.api
 
     with patch(

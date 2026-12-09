@@ -192,9 +192,7 @@ class HomeAssistantAPI(CoreSysAttributes):
         session applies then. Never falls back to it once Core does, a missing
         socket fails the request instead.
         """
-        if not app.access_homeassistant_api or not core_binds_app_sockets(
-            self.sys_homeassistant.version
-        ):
+        if not core_binds_app_sockets(self.sys_homeassistant.version):
             return None
 
         session = self._app_sessions.get(app.slug)
