@@ -9,7 +9,8 @@ import aiohttp
 from awesomeversion import AwesomeVersion
 import pytest
 
-from supervisor.const import SERVER_SOFTWARE
+from supervisor.apps.app import App
+from supervisor.const import SERVER_SOFTWARE, WEBSESSION_MAX_HEADER_SIZE
 from supervisor.coresys import CoreSys
 from supervisor.docker.const import ContainerState
 from supervisor.docker.monitor import DockerContainerStateEvent
@@ -201,6 +202,10 @@ async def test_unix_session_uses_core_socket_path(coresys: CoreSys):
         )
         assert isinstance(session.cookie_jar, aiohttp.DummyCookieJar)
         assert session.headers[aiohttp.hdrs.USER_AGENT] == SERVER_SOFTWARE
+        # pylint: disable-next=protected-access
+        assert session._max_field_size == WEBSESSION_MAX_HEADER_SIZE
+        # pylint: disable-next=protected-access
+        assert session._max_line_size == WEBSESSION_MAX_HEADER_SIZE
     finally:
         await coresys.homeassistant.api.close()
 
@@ -870,14 +875,21 @@ async def test_connect_websocket_unix(coresys: CoreSys):
     """Test connect_websocket uses WSClient.connect for Unix socket."""
     mock_ws_client = MagicMock()
     with (
-        patch.object(type(coresys.homeassistant.api), "use_unix_socket", True),
+        patch.object(
+            type(coresys.homeassistant.api),
+            "core_socket_path",
+            Path("/run/os/core/core.sock"),
+        ),
         patch(
             "supervisor.homeassistant.api.WSClient.connect",
             new_callable=AsyncMock,
             return_value=mock_ws_client,
         ) as mock_connect,
     ):
-        result = await coresys.homeassistant.api.connect_websocket()
+        try:
+            result = await coresys.homeassistant.api.connect_websocket()
+        finally:
+            await coresys.homeassistant.api.close()
 
     assert result is mock_ws_client
     mock_connect.assert_called_once()
@@ -977,3 +989,98 @@ async def test_connect_websocket_tcp(coresys: CoreSys):
     # Verify connect_with_auth was called with the fresh token
     mock_connect.assert_called_once()
     assert mock_connect.call_args.args[2] == "fresh_token"
+
+
+# --- session_for_app ---
+
+
+@pytest.mark.parametrize(
+    ("core_version", "min_version"),
+    [
+        pytest.param("2027.1.0", "TBD", id="core-unreleased"),
+        pytest.param("2026.12.0", "2027.1.0", id="core-too-old"),
+        pytest.param("landingpage", "2027.1.0", id="landingpage"),
+    ],
+)
+def test_session_for_app_supervisor_own(
+    coresys: CoreSys,
+    install_app_ssh: App,
+    core_version: str,
+    min_version: str,
+):
+    """Test apps' requests use Supervisor's own session below the version gate."""
+    coresys.homeassistant.version = AwesomeVersion(core_version)
+
+    with patch(
+        "supervisor.homeassistant.const.CORE_APP_SOCKET_MIN_VERSION",
+        AwesomeVersion(min_version),
+    ):
+        assert coresys.homeassistant.api.session_for_app(install_app_ssh) is None
+
+
+@pytest.mark.parametrize(
+    "homeassistant_api",
+    [
+        pytest.param(True, id="core-api"),
+        # Access revoked after the proxy checked it, e.g. by a restore
+        pytest.param(False, id="core-api-revoked"),
+    ],
+)
+@pytest.mark.usefixtures("tmp_run_dir")
+async def test_session_for_app(
+    coresys: CoreSys, install_app_ssh: App, homeassistant_api: bool
+):
+    """Test an app's requests use a session on its own socket once Core binds it."""
+    coresys.homeassistant.version = AwesomeVersion("2027.1.0")
+    install_app_ssh.data["homeassistant_api"] = homeassistant_api
+    api = coresys.homeassistant.api
+
+    with patch(
+        "supervisor.homeassistant.const.CORE_APP_SOCKET_MIN_VERSION",
+        AwesomeVersion("2027.1.0"),
+    ):
+        session = api.session_for_app(install_app_ssh)
+        try:
+            assert isinstance(session.connector, aiohttp.UnixConnector)
+            assert session.connector.path == str(
+                coresys.config.path_run / "core" / "apps" / "local_ssh" / "core.sock"
+            )
+            assert isinstance(session.cookie_jar, aiohttp.DummyCookieJar)
+            assert session.headers[aiohttp.hdrs.USER_AGENT] == SERVER_SOFTWARE
+            # pylint: disable-next=protected-access
+            assert session._max_field_size == WEBSESSION_MAX_HEADER_SIZE
+            # pylint: disable-next=protected-access
+            assert session._max_line_size == WEBSESSION_MAX_HEADER_SIZE
+            assert api.session_for_app(install_app_ssh) is session
+        finally:
+            await api.close()
+
+    assert session.closed
+
+
+@pytest.mark.parametrize(
+    ("state", "closed"),
+    [
+        pytest.param(ContainerState.STOPPED, True, id="stopped"),
+        pytest.param(ContainerState.FAILED, True, id="failed"),
+        pytest.param(ContainerState.RUNNING, False, id="running"),
+    ],
+)
+@pytest.mark.usefixtures("tmp_run_dir")
+async def test_app_sessions_closed_with_core(
+    coresys: CoreSys, install_app_ssh: App, state: ContainerState, closed: bool
+):
+    """Test apps' sessions to Core are closed when Core stops."""
+    coresys.homeassistant.version = AwesomeVersion("2027.1.0")
+    api = coresys.homeassistant.api
+    with patch(
+        "supervisor.homeassistant.const.CORE_APP_SOCKET_MIN_VERSION",
+        AwesomeVersion("2027.1.0"),
+    ):
+        session = api.session_for_app(install_app_ssh)
+
+    try:
+        await api.container_state_changed(core_state_event(state))
+        assert session.closed is closed
+    finally:
+        await api.close()

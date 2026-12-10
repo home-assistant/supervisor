@@ -1041,6 +1041,10 @@ class AppConfigurationInvalidError(AppConfigurationError, APIError):
         super().__init__(None, logger)
 
 
+class AppConfigurationDeviceMissingError(AppConfigurationInvalidError):
+    """Raise if app configuration is invalid only because a device is missing."""
+
+
 class AppBootConfigCannotChangeError(AppsError, APIError):
     """Raise if user attempts to change app boot config when it can't be changed."""
 
@@ -1149,6 +1153,27 @@ class AppNotSupportedHomeAssistantVersionError(AppNotSupportedError, AppAPIError
     ) -> None:
         """Initialize exception."""
         super().__init__(logger, app=app, version=version)
+
+
+class AppSlugTooLongForCoreSocketError(AppNotSupportedError, AppAPIError):
+    """App can't start as its slug is too long for its Core socket."""
+
+    error_key = "app_slug_too_long_for_core_socket_error"
+    message_template = (
+        "App {app} can't start: its slug is longer than {max_length} characters, "
+        "too long for its Home Assistant API socket. Please report this to the app "
+        "developer"
+    )
+
+    def __init__(  # pylint: disable=useless-parent-delegation
+        self,
+        logger: Callable[..., None] | None = None,
+        *,
+        app: Any,
+        max_length: int,
+    ) -> None:
+        """Initialize exception."""
+        super().__init__(logger, app=app, max_length=max_length)
 
 
 class AppRebuildImageBasedError(AppNotSupportedError, AppAPIError):

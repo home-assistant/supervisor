@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from http import HTTPStatus
 from ipaddress import IPv4Address
 import logging
@@ -23,6 +23,7 @@ from ..const import (
     DOCKER_CPU_RUNTIME_ALLOCATION,
     SECURITY_DISABLE,
     SECURITY_PROFILE,
+    SOCKET_NAME_CORE,
     SOCKET_NAME_SUPERVISOR,
     SYSTEMD_JOURNAL_PERSISTENT,
     SYSTEMD_JOURNAL_VOLATILE,
@@ -50,6 +51,7 @@ from ..utils.sentinel import DEFAULT
 from ..utils.sentry import async_capture_exception
 from .const import (
     ADDON_BUILDER_IMAGE,
+    ENV_HOMEASSISTANT_API_SOCKET,
     ENV_SUPERVISOR_SOCKET,
     ENV_TIME,
     ENV_TOKEN,
@@ -69,6 +71,7 @@ from .const import (
     PATH_PRIVATE_DATA,
     PATH_PUBLIC_CONFIG,
     PATH_RUN_API,
+    PATH_RUN_CORE,
     PATH_SHARE,
     PATH_SSL,
     REDUCED_CAPABILITIES_DROP,
@@ -242,6 +245,11 @@ class DockerApp(DockerInterface):
         if not self.app.slug_too_long_for_socket:
             environment[ENV_SUPERVISOR_SOCKET] = (
                 PATH_RUN_API / SOCKET_NAME_SUPERVISOR
+            ).as_posix()
+        # Set even before a Core binds it, clients fall back while the file is absent
+        if self.app.access_homeassistant_api:
+            environment[ENV_HOMEASSISTANT_API_SOCKET] = (
+                PATH_RUN_CORE / SOCKET_NAME_CORE
             ).as_posix()
         if self.app.supervisor_api_tcp:
             environment[ENV_TOKEN] = self.app.supervisor_token
@@ -456,6 +464,30 @@ class DockerApp(DockerInterface):
         return None
 
     @property
+    def _socket_mounts(self) -> list[DockerMount]:
+        """Return mounts of the folders Supervisor and Core listen for the app in."""
+        mounts: list[DockerMount] = []
+        if not self.app.slug_too_long_for_socket:
+            mounts.append(
+                DockerMount(
+                    type=MountType.BIND,
+                    source=self.app.path_extern_run_supervisor.as_posix(),
+                    target=PATH_RUN_API.as_posix(),
+                    read_only=True,
+                )
+            )
+        if self.app.access_homeassistant_api:
+            mounts.append(
+                DockerMount(
+                    type=MountType.BIND,
+                    source=self.app.path_extern_run_core.as_posix(),
+                    target=PATH_RUN_CORE.as_posix(),
+                    read_only=True,
+                )
+            )
+        return mounts
+
+    @property
     def mounts(self) -> list[DockerMount]:
         """Return mounts for container."""
         app_mapping = self.app.map_volumes
@@ -474,16 +506,7 @@ class DockerApp(DockerInterface):
             ),
         ]
 
-        # Supervisor listens for the app in here
-        if not self.app.slug_too_long_for_socket:
-            mounts.append(
-                DockerMount(
-                    type=MountType.BIND,
-                    source=self.app.path_extern_run_supervisor.as_posix(),
-                    target=PATH_RUN_API.as_posix(),
-                    read_only=True,
-                )
-            )
+        mounts.extend(self._socket_mounts)
 
         # setup config mappings
         if MappingType.CONFIG in app_mapping:
@@ -897,12 +920,13 @@ class DockerApp(DockerInterface):
 
             temp_dir, build_args = await self.sys_run_in_executor(pre_build_setup)
 
-            result = await self.sys_docker.run_command(
-                ADDON_BUILDER_IMAGE,
-                tag=builder_version_tag,
-                name=builder_name,
-                **build_args,
-            )
+            async with self.sys_docker.release_build_cache():
+                result = await self.sys_docker.run_command(
+                    ADDON_BUILDER_IMAGE,
+                    tag=builder_version_tag,
+                    name=builder_name,
+                    **build_args,
+                )
         except DockerError as err:
             raise DockerBuildError(
                 f"Can't build {self.image}:{version}: {err!s}", _LOGGER.error
@@ -975,6 +999,7 @@ class DockerApp(DockerInterface):
         old_image: str | None = None,
         image: str | None = None,
         version: AwesomeVersion | None = None,
+        old_need_build: bool = False,
     ) -> None:
         """Check if old version exists and cleanup other versions of image not in use."""
         if not (use_image := image or self.image):
@@ -982,18 +1007,24 @@ class DockerApp(DockerInterface):
         if not (use_version := version or self.version):
             raise DockerError("Cannot determine version from metadata!", _LOGGER.error)
 
-        await self.sys_docker.cleanup_old_images(
-            use_image,
-            use_version,
-            {old_image} if old_image else None,
-            keep_images={
-                f"{app.image}:{app.version}"
-                for app in self.sys_apps.installed
-                if app.slug != self.app.slug
-                and app.image
-                and app.image in {old_image, use_image}
-            },
-        )
+        # Pulled images leave no build cache behind
+        async with (
+            self.sys_docker.release_build_cache()
+            if old_need_build or self.app.need_build
+            else nullcontext()
+        ):
+            await self.sys_docker.cleanup_old_images(
+                use_image,
+                use_version,
+                {old_image} if old_image else None,
+                keep_images={
+                    f"{app.image}:{app.version}"
+                    for app in self.sys_apps.installed
+                    if app.slug != self.app.slug
+                    and app.image
+                    and app.image in {old_image, use_image}
+                },
+            )
 
     @Job(
         name="docker_app_write_stdin",

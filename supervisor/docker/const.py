@@ -31,6 +31,9 @@ GITHUB_CONTAINER_REGISTRY = "ghcr.io"
 # disposition (i.e. no userspace handler ran). POSIX convention is 128 + signal.
 EXIT_CODE_SIGTERM_DEFAULT = 128 + signal.SIGTERM
 
+# Build cache record type of RUN --mount=type=cache mounts
+BUILD_CACHE_TYPE_CACHE_MOUNT = "exec.cachemount"
+
 
 class Capabilities(StrEnum):
     """Linux Capabilities."""
@@ -164,6 +167,7 @@ class Ulimit:
 ENV_CORE_API_SOCKET = "SUPERVISOR_CORE_API_SOCKET"
 ENV_SUPERVISOR_SOCKET = "SUPERVISOR_SOCKET"
 ENV_DUPLICATE_LOG_FILE = "HA_DUPLICATE_LOG_FILE"
+ENV_HOMEASSISTANT_API_SOCKET = "HOMEASSISTANT_API_SOCKET"
 ENV_TIME = "TZ"
 ENV_TOKEN = "SUPERVISOR_TOKEN"
 ENV_TOKEN_OLD = "HASSIO_TOKEN"

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import logging
 from pathlib import Path, PurePath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 from aiohttp import hdrs
@@ -15,7 +15,7 @@ from awesomeversion import AwesomeVersion
 from multidict import MultiMapping
 from yarl import URL
 
-from ..const import SERVER_SOFTWARE, SOCKET_NAME_CORE
+from ..const import SERVER_SOFTWARE, SOCKET_NAME_CORE, WEBSESSION_MAX_HEADER_SIZE
 from ..coresys import CoreSys, CoreSysAttributes
 from ..docker.const import ENV_CORE_API_SOCKET, ContainerState
 from ..docker.monitor import DockerContainerStateEvent
@@ -26,9 +26,17 @@ from ..exceptions import (
 )
 from ..utils import version_is_new_enough
 from .const import LANDINGPAGE
+from .validate import core_binds_app_sockets
 from .websocket import WSClient
 
+if TYPE_CHECKING:
+    from ..apps.app import App
+
 _LOGGER: logging.Logger = logging.getLogger(__name__)
+
+# Core identifies an app by its socket, the host part is never resolved
+APP_API_URL = "http://localhost"
+APP_WS_URL = "ws://localhost/api/websocket"
 
 CORE_UNIX_SOCKET_MIN_VERSION: AwesomeVersion = AwesomeVersion(
     "2026.4.0.dev202603250907"
@@ -38,6 +46,19 @@ GET_CORE_STATE_MIN_VERSION: AwesomeVersion = AwesomeVersion("2023.8.0.dev2023072
 # added the endpoint. Requesting it from a dev build without the endpoint
 # fails gracefully (404 -> None).
 HTTP_CONFIG_MIN_VERSION: AwesomeVersion = AwesomeVersion("2026.8.0.dev202607280000")
+
+
+def _unix_session(path: Path) -> aiohttp.ClientSession:
+    """Return a session to Core over a Unix socket."""
+    # Unlike Core's IP over TCP, "localhost" lets a real jar store cookies
+    # from any Core view and replay them on every later request
+    return aiohttp.ClientSession(
+        connector=aiohttp.UnixConnector(path=str(path)),
+        cookie_jar=aiohttp.DummyCookieJar(),
+        headers={hdrs.USER_AGENT: SERVER_SOFTWARE},
+        max_line_size=WEBSESSION_MAX_HEADER_SIZE,
+        max_field_size=WEBSESSION_MAX_HEADER_SIZE,
+    )
 
 
 @dataclass(frozen=True)
@@ -79,6 +100,7 @@ class HomeAssistantAPI(CoreSysAttributes):
         self._token_lock: asyncio.Lock = asyncio.Lock()
         self._container: CoreContainer | None = None
         self._unix_session: aiohttp.ClientSession | None = None
+        self._app_sessions: dict[str, aiohttp.ClientSession] = {}
         self._core_connected: bool = False
         self._core_used_supervisor_socket: bool = False
         self._core_container_running: bool | None = None
@@ -176,18 +198,39 @@ class HomeAssistantAPI(CoreSysAttributes):
         not exist yet (e.g. during Core startup), requests will fail with a
         connection error handled by the caller.
         """
-        if not self.use_unix_socket:
+        if (socket_path := self.core_socket_path) is None:
             return self.sys_websession
 
         if self._unix_session is None or self._unix_session.closed:
-            # Unlike Core's IP over TCP, "localhost" lets a real jar store cookies
-            # from any Core view and replay them on every later request
-            self._unix_session = aiohttp.ClientSession(
-                connector=aiohttp.UnixConnector(path=str(self.core_socket_path)),
-                cookie_jar=aiohttp.DummyCookieJar(),
-                headers={hdrs.USER_AGENT: SERVER_SOFTWARE},
-            )
+            self._unix_session = _unix_session(socket_path)
         return self._unix_session
+
+    def session_for_app(self, app: App) -> aiohttp.ClientSession | None:
+        """Return the session forwarding an app's requests to Core as the app.
+
+        None while Core does not bind a socket for each app, Supervisor's own
+        session applies then. Never falls back to it once Core does, a missing
+        socket fails the request instead.
+        """
+        if not core_binds_app_sockets(self.sys_homeassistant.version):
+            return None
+
+        session = self._app_sessions.get(app.slug)
+        if session is None or session.closed:
+            session = self._app_sessions[app.slug] = _unix_session(
+                app.path_run_core / SOCKET_NAME_CORE
+            )
+        return session
+
+    async def close_app_session(self, slug: str) -> None:
+        """Close the session forwarding an app's requests to Core."""
+        if (session := self._app_sessions.pop(slug, None)) and not session.closed:
+            await session.close()
+
+    async def _close_app_sessions(self) -> None:
+        """Close the sessions forwarding apps' requests to Core."""
+        for slug in list(self._app_sessions):
+            await self.close_app_session(slug)
 
     @property
     def api_url(self) -> str:
@@ -220,13 +263,15 @@ class HomeAssistantAPI(CoreSysAttributes):
 
         self._core_connected = False
         self._core_used_supervisor_socket = False
+        await self._close_app_sessions()
 
     async def close(self) -> None:
-        """Close the Unix socket session."""
+        """Close the Unix socket sessions."""
         # Detach first, a request during the close would create a new session
         session, self._unix_session = self._unix_session, None
         if session and not session.closed:
             await session.close()
+        await self._close_app_sessions()
 
     async def _ensure_access_token(self) -> None:
         """Ensure there is a valid access token.
@@ -288,12 +333,12 @@ class HomeAssistantAPI(CoreSysAttributes):
         _LOGGER.debug("Error on call %s: %s", url, message)
         return error_type(message)
 
-    async def connect_websocket(self) -> WSClient:
+    async def connect_websocket(self, app: App | None = None) -> WSClient:
         """Connect a WebSocket to Core, handling auth as appropriate.
 
         For Unix socket connections, no authentication is needed.
         For TCP connections, handles token management with one retry
-        on auth failure.
+        on auth failure. With an app, connects as that app (see session_for_app).
 
         Raises:
             HomeAssistantAPIError: On connection or auth failure.
@@ -301,22 +346,24 @@ class HomeAssistantAPI(CoreSysAttributes):
         """
         # Read once, the container can be removed while connecting
         try:
-            use_unix_socket = self.use_unix_socket
-            session = self.session
-            ws_url = self.ws_url
+            if app and (app_session := self.session_for_app(app)):
+                session, url, use_unix_socket = app_session, APP_WS_URL, True
+            else:
+                use_unix_socket = self.use_unix_socket
+                session, url = self.session, self.ws_url
         except HomeAssistantAPIError as err:
             raise HomeAssistantWSConnectionError(str(err)) from err
 
         try:
             if use_unix_socket:
-                return await WSClient.connect(session, ws_url)
+                return await WSClient.connect(session, url)
 
             for attempt in (1, 2):
                 try:
                     await self._ensure_access_token()
                     assert self._access_token
                     return await WSClient.connect_with_auth(
-                        session, ws_url, self._access_token
+                        session, url, self._access_token
                     )
                 except HomeAssistantAuthError:
                     self._access_token = None
@@ -327,9 +374,7 @@ class HomeAssistantAPI(CoreSysAttributes):
             TimeoutError,
             aiohttp.ClientError,
         ) as err:
-            raise self._request_error(
-                ws_url, err, HomeAssistantWSConnectionError
-            ) from err
+            raise self._request_error(url, err, HomeAssistantWSConnectionError) from err
 
         # Unreachable, but satisfies type checker
         raise RuntimeError("Unreachable")
@@ -345,6 +390,7 @@ class HomeAssistantAPI(CoreSysAttributes):
         timeout: int | None = 30,
         params: MultiMapping[str] | None = None,
         headers: dict[str, str] | None = None,
+        app: App | None = None,
     ) -> AsyncIterator[aiohttp.ClientResponse]:
         """Async context manager to make requests to Home Assistant Core API.
 
@@ -370,6 +416,8 @@ class HomeAssistantAPI(CoreSysAttributes):
             timeout: Request timeout in seconds
             params: URL query parameters
             headers: Additional HTTP headers
+            app: Make the request as this app (see session_for_app). Core's
+                answer then goes to the app, a 401 included
 
         Yields:
             aiohttp.ClientResponse: The HTTP response object
@@ -381,14 +429,20 @@ class HomeAssistantAPI(CoreSysAttributes):
                 credentials (HTTP 401), after one token refresh over TCP
 
         """
+        # As an app, a 401 is Core's answer for the app, not about Supervisor's
+        # credentials
+        if app and (app_session := self.session_for_app(app)):
+            session, base_url, use_token, as_app = app_session, APP_API_URL, False, True
+        else:
+            # Read once, the container can be removed while the request runs
+            use_token = not self.use_unix_socket
+            session, base_url, as_app = self.session, self.api_url, False
+
         # encoded=True makes yarl send the path byte-for-byte. Without it, yarl
         # would normalize percent-encoded unreserved characters (e.g. %5F -> _),
         # which lets a path that passed a deny check upstream turn into a
         # different one on the wire.
-        url = URL(f"{self.api_url}/{path}", encoded=True)
-        # Read once, the container can be removed while the request runs
-        use_unix_socket = self.use_unix_socket
-        session = self.session
+        url = URL(f"{base_url}/{path}", encoded=True)
         headers = headers or {}
         client_timeout = aiohttp.ClientTimeout(total=timeout)
 
@@ -397,7 +451,7 @@ class HomeAssistantAPI(CoreSysAttributes):
 
         for _ in (1, 2):
             try:
-                if not use_unix_socket:
+                if use_token:
                     await self._ensure_access_token()
                     headers[hdrs.AUTHORIZATION] = f"Bearer {self._access_token}"
                 async with session.request(
@@ -410,19 +464,18 @@ class HomeAssistantAPI(CoreSysAttributes):
                     params=params,
                     ssl=False,
                 ) as resp:
-                    if resp.status == 401 and not use_unix_socket:
+                    if resp.status != 401 or as_app:
+                        yield resp
+                        return
+                    if use_token:
                         self._access_token = None
                         continue
-                    if resp.status == 401:
-                        # Over the Unix socket there is no token to refresh:
-                        # Core does not accept the Supervisor user itself.
-                        _LOGGER.error(
-                            "Home Assistant rejected Supervisor credentials on %s",
-                            path,
-                        )
-                        raise HomeAssistantAuthError
-                    yield resp
-                    return
+                    # Over the Unix socket there is no token to refresh:
+                    # Core does not accept the Supervisor user itself.
+                    _LOGGER.error(
+                        "Home Assistant rejected Supervisor credentials on %s", path
+                    )
+                    raise HomeAssistantAuthError
             except (TimeoutError, aiohttp.ClientError) as err:
                 raise self._request_error(url, err, HomeAssistantAPIError) from err
 

@@ -95,9 +95,11 @@ class DockerStats:
     def _calc_block_io(self, blkio):
         """Calculate block IO stats."""
         for stats in blkio["io_service_bytes_recursive"]:
-            if stats["op"] == "Read":
+            # cgroupv1 reports "Read"/"Write", cgroupv2 "read"/"write"
+            op = stats["op"].lower()
+            if op == "read":
                 self._blk_read += stats["value"]
-            elif stats["op"] == "Write":
+            elif op == "write":
                 self._blk_write += stats["value"]
 
     @property

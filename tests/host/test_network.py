@@ -248,6 +248,83 @@ async def test_load_outdated_settings_reapplies(
     assert network_manager_service.ActivateConnection.calls == []
 
 
+@pytest.mark.parametrize(
+    ("sections", "auth"),
+    [
+        pytest.param({}, AuthMethod.OPEN, id="open"),
+        pytest.param(
+            {
+                "802-11-wireless-security": {
+                    "auth-alg": Variant("s", "open"),
+                    "key-mgmt": Variant("s", "none"),
+                }
+            },
+            AuthMethod.WEP,
+            id="wep",
+        ),
+        pytest.param(
+            {
+                "802-11-wireless-security": {
+                    "auth-alg": Variant("s", "open"),
+                    "key-mgmt": Variant("s", "wpa-psk"),
+                }
+            },
+            AuthMethod.WPA_PSK,
+            id="wpa-psk",
+        ),
+        pytest.param(
+            {"802-11-wireless-security": {"key-mgmt": Variant("s", "sae")}},
+            AuthMethod.SAE,
+            id="sae",
+        ),
+        pytest.param(
+            {"802-11-wireless-security": {"key-mgmt": Variant("s", "wpa-eap")}},
+            AuthMethod.UNSUPPORTED,
+            id="unsupported",
+        ),
+    ],
+)
+async def test_load_wifi_profile_keeps_security(
+    coresys: CoreSys,
+    network_manager_service: NetworkManagerService,
+    device_wlan0_service: DeviceService,
+    active_wifi_settings_service: ConnectionSettingsService,
+    sections: dict[str, dict[str, Variant]],
+    auth: AuthMethod,
+):
+    """Test load updates an active wifi profile without touching its security."""
+    active_wifi_settings_service.settings |= sections
+    await coresys.dbus.network.get("wlan0").update()
+    network_manager_service.ActivateConnection.calls.clear()
+    device_wlan0_service.Reapply.calls.clear()
+    active_wifi_settings_service.Update.calls.clear()
+
+    await coresys.host.network.load()
+
+    # The calls of all profiles are tracked together, pick the wifi one
+    wifi_updates = [
+        settings
+        for (settings,) in active_wifi_settings_service.Update.calls
+        if settings["connection"]["type"].value == "802-11-wireless"
+    ]
+    assert len(wifi_updates) == 1
+    # A section without secrets makes NetworkManager keep the stored ones
+    assert wifi_updates[0].get("802-11-wireless-security") == sections.get(
+        "802-11-wireless-security"
+    )
+    assert coresys.host.network.get("wlan0").wifi.auth == auth
+
+    # The profile changed (Supervisor defaults applied) with the connection
+    # active, so the settings are reapplied in place without re-activation
+    assert (
+        "/org/freedesktop/NetworkManager/Devices/3",
+        {},
+        0,
+        0,
+    ) in device_wlan0_service.Reapply.calls
+    assert network_manager_service.ActivateConnection.calls == []
+
+
 def _import_profile(service: ConnectionSettingsService, *, marked: bool) -> None:
     """Turn eth0's profile into one imported from a CONFIG folder."""
     del service.settings["connection"]["interface-name"]

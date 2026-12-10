@@ -9,6 +9,7 @@ from aiohttp.test_utils import TestClient
 from awesomeversion import AwesomeVersion
 import pytest
 
+from supervisor.apps.app import App
 from supervisor.backups.manager import BackupManager
 from supervisor.const import DNS_SUFFIX, CoreState
 from supervisor.coresys import CoreSys
@@ -868,10 +869,109 @@ async def test_update_skips_health_check_when_core_not_running(
     # Health check must not run when Core wasn't running on entry.
     mock_get_config.assert_not_called()
     mock_frontend.assert_not_called()
-    # Caller (restore flow) is responsible for cleanup later.
-    mock_cleanup.assert_not_called()
+    # The image of the version restored away from is removed.
+    mock_cleanup.assert_called_once_with(
+        old_image="ghcr.io/home-assistant/qemux86-64-homeassistant"
+    )
     assert (
         Issue(IssueType.UPDATE_ROLLBACK, ContextType.CORE, reference="2026.4.4")
         not in coresys.resolution.issues
     )
     assert coresys.homeassistant.version == AwesomeVersion("2026.4.4")
+
+
+@pytest.mark.parametrize(
+    "cleanup_error",
+    [
+        pytest.param(None, id="cleanup_succeeds"),
+        pytest.param(DockerError("cleanup failed"), id="cleanup_fails"),
+    ],
+)
+async def test_update_stopped_core_cleans_up_old_image(
+    core_api_client_with_root: tuple[TestClient, str],
+    coresys: CoreSys,
+    cleanup_error: DockerError | None,
+):
+    """Test updating a stopped Core removes the previous image.
+
+    Core is kept stopped on purpose on some systems (e.g. a standby
+    install), and every update would otherwise leave one image behind.
+    A failed cleanup must not fail the update.
+    """
+    api_client, root = core_api_client_with_root
+    coresys.hardware.disk.get_disk_free_space = lambda x: 5000
+    coresys.homeassistant.version = AwesomeVersion("2026.11.2")
+    coresys.homeassistant.set_image("ghcr.io/home-assistant/qemux86-64-homeassistant")
+
+    with (
+        patch.object(DockerInterface, "update") as mock_update,
+        patch.object(DockerInterface, "is_running", AsyncMock(return_value=False)),
+        patch.object(DockerInterface, "exists", AsyncMock(return_value=False)),
+        patch.object(
+            DockerHomeAssistant,
+            "version",
+            new=PropertyMock(return_value=AwesomeVersion("2026.11.3")),
+        ),
+        patch.object(HomeAssistantCore, "start") as mock_start,
+        patch.object(HomeAssistantAPI, "get_config") as mock_get_config,
+        patch.object(
+            DockerInterface, "cleanup", side_effect=cleanup_error
+        ) as mock_cleanup,
+    ):
+        resp = await api_client.post(f"{root}/update", json={"version": "2026.11.3"})
+
+    assert resp.status == 200
+    mock_update.assert_called_once()
+    mock_start.assert_not_called()
+    mock_get_config.assert_not_called()
+    mock_cleanup.assert_called_once_with(
+        old_image="ghcr.io/home-assistant/qemux86-64-homeassistant"
+    )
+    assert coresys.homeassistant.version == AwesomeVersion("2026.11.3")
+
+
+async def test_api_core_sockets(
+    api_client_with_prefix: tuple[TestClient, str],
+    install_app_ssh: App,
+    install_app_example: App,
+):
+    """Test Core gets the sockets to listen on for apps with Core API access."""
+    client, prefix = api_client_with_prefix
+    install_app_ssh.data["homeassistant_api"] = True
+    install_app_example.data["homeassistant_api"] = False
+
+    resp = await client.get(f"{prefix}/core/sockets")
+
+    assert resp.status == 200
+    assert (await resp.json())["data"] == {
+        "sockets": [
+            {
+                "slug": "local_ssh",
+                "name": "Terminal & SSH",
+                "path": "/run/supervisor/core/apps/local_ssh/core.sock",
+                "role": "admin",
+            }
+        ]
+    }
+
+
+async def test_api_core_sockets_long_slug(api_client: TestClient, install_app_ssh: App):
+    """Test apps whose slug is over the cap are left out, they can't start."""
+    install_app_ssh.data["homeassistant_api"] = True
+
+    with patch("supervisor.apps.model.SLUG_MAX_LENGTH", 5):
+        resp = await api_client.get("/core/sockets")
+
+    assert resp.status == 200
+    assert (await resp.json())["data"] == {"sockets": []}
+
+
+async def test_api_core_sockets_core_only(
+    app_api_client_with_prefix: tuple[TestClient, str],
+):
+    """Test only Core may list the app sockets."""
+    client, prefix = app_api_client_with_prefix
+
+    resp = await client.get(f"{prefix}/core/sockets")
+
+    assert resp.status == 401
