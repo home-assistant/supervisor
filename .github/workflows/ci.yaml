@@ -163,7 +163,7 @@ jobs:
         run: |
           echo "::add-matcher::.github/workflows/matchers/hadolint.json"
       - name: Check Dockerfile
-        uses: docker://hadolint/hadolint:v2.15.1
+        uses: docker://hadolint/hadolint:v2.16.1
         with:
           args: hadolint Dockerfile
 
