@@ -659,3 +659,55 @@ async def test_api_network_info_unknown_wifi_auth(
         "ssid": "EnterpriseNetwork",
         "signal": 80,
     }
+
+
+async def test_api_network_interface_info_unsupported_method(
+    api_client: TestClient,
+    coresys: CoreSys,
+    connection_settings_service: ConnectionSettingsService,
+):
+    """Test v1 reports a method Supervisor can't write as disabled, as before."""
+    connection_settings_service.settings["ipv4"]["method"] = Variant("s", "shared")
+    await coresys.dbus.network.get(TEST_INTERFACE_ETH_NAME).settings.reload()
+    await coresys.host.network.update()
+
+    resp = await api_client.get(f"/network/interface/{TEST_INTERFACE_ETH_NAME}/info")
+    result = await resp.json()
+    assert result["data"]["ipv4"]["method"] == "disabled"
+    assert "supervisor_managed" not in result["data"]
+
+
+async def test_api_network_interface_update_unsupported_method_rejected(
+    api_client: TestClient,
+):
+    """Test v1 refuses to write the unsupported method."""
+    resp = await api_client.post(
+        f"/network/interface/{TEST_INTERFACE_ETH_NAME}/update",
+        json={"ipv4": {"method": "unsupported"}},
+    )
+    assert resp.status == 400
+    result = await resp.json()
+    assert "method unsupported is read-only and cannot be set" in result["message"]
+
+
+async def test_api_network_interface_update_keeps_unsupported_method(
+    api_client: TestClient,
+    coresys: CoreSys,
+    connection_settings_service: ConnectionSettingsService,
+):
+    """Test a v1 update of one family leaves the other's unsupported method alone."""
+    connection_settings_service.settings["ipv4"]["method"] = Variant("s", "shared")
+    await coresys.dbus.network.get(TEST_INTERFACE_ETH_NAME).settings.reload()
+    await coresys.host.network.update()
+    connection_settings_service.Update.calls.clear()
+
+    resp = await api_client.post(
+        f"/network/interface/{TEST_INTERFACE_ETH_NAME}/update",
+        json={"ipv6": {"method": "auto"}},
+    )
+    assert resp.status == 200, await resp.text()
+
+    assert len(connection_settings_service.Update.calls) == 1
+    assert connection_settings_service.settings["ipv4"]["method"] == Variant(
+        "s", "shared"
+    )

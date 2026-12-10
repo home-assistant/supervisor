@@ -20,6 +20,10 @@ class InterfaceMethod(StrEnum):
     DISABLED = "disabled"
     STATIC = "static"
     AUTO = "auto"
+    # A stored profile's method that Supervisor can't write (e.g. shared or
+    # link-local IPv4, dhcp or ignore IPv6). Never accepted on write and makes
+    # the profile not Supervisor managed, see `Interface.supervisor_managed`.
+    UNSUPPORTED = "unsupported"
 
 
 class InterfaceAddrGenMode(StrEnum):
@@ -58,7 +62,8 @@ class AuthMethod(StrEnum):
     # A stored profile's auth method that Supervisor doesn't (yet) understand
     # (e.g. wpa-eap, owe). Reported on GET so the profile and its
     # observed state (SSID/signal) stay visible, but never accepted on write
-    # - see `_map_nm_wifi()` and `_validate_wifi_config_v2()`.
+    # and makes the profile not Supervisor managed, see
+    # `Interface.supervisor_managed`.
     UNSUPPORTED = "unsupported"
 
 
