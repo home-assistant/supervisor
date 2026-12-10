@@ -919,6 +919,27 @@ async def test_api_check_timeout(
     assert message in caplog.text
 
 
+@pytest.mark.usefixtures("container")
+async def test_api_check_container_crashed(
+    coresys: CoreSys, caplog: pytest.LogCaptureFixture
+):
+    """Test a container which stops during startup is a crash, not a timeout."""
+    coresys.homeassistant.version = AwesomeVersion("2023.9.0")
+
+    with (
+        patch.object(DockerHomeAssistant, "start"),
+        patch.object(DockerHomeAssistant, "is_running", return_value=False),
+        patch.object(DockerAPI, "container_is_initialized", return_value=True),
+        patch("supervisor.homeassistant.core.asyncio.sleep"),
+        pytest.raises(HomeAssistantCrashError) as exc_info,
+    ):
+        await coresys.homeassistant.core.start()
+
+    assert exc_info.type is HomeAssistantCrashError
+    assert "Home Assistant has crashed!" in caplog.text
+    coresys.homeassistant.api.get_api_state.assert_not_called()
+
+
 async def test_api_check_success(
     coresys: CoreSys, container: DockerContainer, caplog: pytest.LogCaptureFixture
 ):
