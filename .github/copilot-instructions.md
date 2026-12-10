@@ -39,6 +39,7 @@ This repository contains the Home Assistant Supervisor, a Python 3 based contain
 
 - Apps are the containerized applications installed from stores. "Add-on" is the legacy term for the same thing. Use "app" in new code, comments and docs, and keep "addon" only where an existing API field, config key or class name still uses it.
 - Use relative imports within the `supervisor/` package (e.g. `from ..docker.manager import ExecReturn`), never absolute `from supervisor...` imports.
+- Never import `orjson` or add a dependency that requires it. It has unpatched vulnerabilities, Supervisor uses the `meteorjson` fork through the helpers in `supervisor/utils/json.py`. When reviewing a dependency bump, check that the new version does not require `orjson`.
 - Use constants from `supervisor/const.py` instead of hardcoding values. Module-specific constants go in a per-module `const.py` (e.g. `supervisor/store/const.py`).
 - Classes that need system access inherit from `CoreSysAttributes` and use the `self.sys_*` properties (`sys_docker`, `sys_homeassistant`, `sys_host`, `sys_dbus`, `sys_bus`, `sys_config`, ...). Access Docker through `self.sys_docker`, never through the Docker SDK directly.
 - All I/O must be async. Run blocking calls through `self.sys_run_in_executor()`. Put sync setup in `__init__` and async initialization in `post_init()` or `load()`.
