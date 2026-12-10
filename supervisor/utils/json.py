@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from atomicwrites import atomic_write
-import orjson
+import meteorjson as orjson
 
 from ..exceptions import JsonFileError
 
