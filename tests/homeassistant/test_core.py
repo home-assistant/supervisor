@@ -34,6 +34,7 @@ from supervisor.exceptions import (
     HomeAssistantJobError,
     HomeAssistantNotRunningError,
     HomeAssistantSocketDirsError,
+    HomeAssistantStartupTimeout,
     HomeAssistantStatsTimeoutError,
     HomeAssistantUnknownError,
     SupervisorUpdateError,
@@ -911,7 +912,7 @@ async def test_api_check_timeout(
 
         with (
             patch("supervisor.homeassistant.core.asyncio.sleep", new=mock_sleep),
-            pytest.raises(HomeAssistantCrashError),
+            pytest.raises(HomeAssistantStartupTimeout),
         ):
             await coresys.homeassistant.core.start()
 
