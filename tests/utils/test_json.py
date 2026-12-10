@@ -1,9 +1,19 @@
 """test json."""
 
+from importlib.util import find_spec
 import time
 from typing import NamedTuple
 
 from supervisor.utils.json import json_dumps, read_json_file, write_json_file
+
+
+def test_orjson_not_installed() -> None:
+    """Fail when a dependency pulls in orjson.
+
+    orjson has unpatched vulnerabilities, we use the meteorjson fork. A
+    dependency that requires orjson would bring the vulnerable package back.
+    """
+    assert find_spec("orjson") is None
 
 
 def test_file_permissions(tmp_path):
