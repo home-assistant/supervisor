@@ -298,6 +298,20 @@ class Backup(JobGroup):
         """Return hash of backup."""
         return hash(self.slug)
 
+    def conflicting_metadata_field(self, backup: Self) -> str | None:
+        """Return a metadata field with different values in the other backup, if any."""
+        # Compare all fields except ones about protection. Current encryption status does not affect equality
+        other_data = backup._data  # pylint: disable=protected-access
+        keys = self._data.keys() | other_data.keys()
+        for k in sorted(keys - IGNORED_COMPARISON_FIELDS):
+            if (
+                k not in self._data
+                or k not in other_data
+                or self._data[k] != other_data[k]
+            ):
+                return k
+        return None
+
     def consolidate(self, backup: Self) -> None:
         """Consolidate two backups with same slug in different locations."""
         if self != backup:
@@ -305,20 +319,13 @@ class Backup(JobGroup):
                 f"Backup {self.slug} and {backup.slug} are not the same backup"
             )
 
-        # Compare all fields except ones about protection. Current encryption status does not affect equality
-        other_data = backup._data  # pylint: disable=protected-access
-        keys = self._data.keys() | other_data.keys()
-        for k in keys - IGNORED_COMPARISON_FIELDS:
-            if (
-                k not in self._data
-                or k not in other_data
-                or self._data[k] != other_data[k]
-            ):
-                raise BackupInvalidError(
-                    f"Cannot consolidate backups in {backup.location} and {self.location} with slug {self.slug} "
-                    f"because field {k} has different values: {self._data.get(k)} and {other_data.get(k)}!",
-                    _LOGGER.error,
-                )
+        if (k := self.conflicting_metadata_field(backup)) is not None:
+            other_data = backup._data  # pylint: disable=protected-access
+            raise BackupInvalidError(
+                f"Cannot consolidate backups in {backup.location} and {self.location} with slug {self.slug} "
+                f"because field {k} has different values: {self._data.get(k)} and {other_data.get(k)}!",
+                _LOGGER.error,
+            )
 
         # In case of conflict we always ignore the ones from the first one. But log them to let the user know
         if conflict := {
@@ -520,7 +527,8 @@ class Backup(JobGroup):
 
             return _outer_secure_tarfile
 
-        outer_secure_tarfile = await self.sys_run_in_executor(_open_outer_tarfile)
+        async with self.sys_backups.location_lock(self.location):
+            outer_secure_tarfile = await self.sys_run_in_executor(_open_outer_tarfile)
         self._outer_secure_tarfile = outer_secure_tarfile
 
         def _close_outer_tarfile() -> int:
