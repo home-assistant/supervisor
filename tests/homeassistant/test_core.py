@@ -864,14 +864,37 @@ async def test_stats_failures(
         await coresys.homeassistant.core.stats()
 
 
+@pytest.mark.parametrize(
+    ("api_state", "api_calls", "message"),
+    [
+        pytest.param(
+            None,
+            10,
+            "No Home Assistant Core response, assuming a fatal startup error",
+            id="no_response",
+        ),
+        pytest.param(
+            APIState("STARTING", False),
+            16,
+            "Home Assistant Core stuck in state STARTING, "
+            "assuming a fatal startup error",
+            id="not_running",
+        ),
+    ],
+)
 async def test_api_check_timeout(
-    coresys: CoreSys, container: DockerContainer, caplog: pytest.LogCaptureFixture
+    coresys: CoreSys,
+    container: DockerContainer,
+    caplog: pytest.LogCaptureFixture,
+    api_state: APIState | None,
+    api_calls: int,
+    message: str,
 ):
     """Test attempts to contact the API timeout."""
     container.show.return_value["State"]["Status"] = "stopped"
     container.show.return_value["State"]["Running"] = False
     coresys.homeassistant.version = AwesomeVersion("2023.9.0")
-    coresys.homeassistant.api.get_api_state.return_value = None
+    coresys.homeassistant.api.get_api_state.return_value = api_state
 
     async def mock_instance_start(*_):
         container.show.return_value["State"]["Status"] = "running"
@@ -892,10 +915,8 @@ async def test_api_check_timeout(
         ):
             await coresys.homeassistant.core.start()
 
-    assert coresys.homeassistant.api.get_api_state.call_count == 10
-    assert (
-        "No Home Assistant Core response, assuming a fatal startup error" in caplog.text
-    )
+    assert coresys.homeassistant.api.get_api_state.call_count == api_calls
+    assert message in caplog.text
 
 
 async def test_api_check_success(
