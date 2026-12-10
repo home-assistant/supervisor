@@ -12,11 +12,25 @@ from supervisor.homeassistant.const import WSEvent
 from supervisor.resolution.const import ContextType, IssueType
 from supervisor.resolution.data import Issue
 
+from tests.const import TEST_ADDON_SLUG
+
 
 async def test_events_not_in_v1(api_client: TestClient):
     """Test the event stream is not part of the v1 API."""
     resp = await api_client.get("/events")
     assert resp.status == 404
+
+
+@pytest.mark.parametrize("api_client_v2", [TEST_ADDON_SLUG], indirect=True)
+@pytest.mark.usefixtures("install_app_ssh")
+async def test_events_only_for_core(api_client_v2: TestClient, coresys: CoreSys):
+    """Test an app is refused the event stream and never listens for events."""
+    await coresys.core.set_state(CoreState.RUNNING)
+
+    resp = await api_client_v2.get("/v2/events")
+
+    assert resp.status == 401
+    assert not coresys.bus._listeners.get("supervisor_event")  # pylint: disable=protected-access
 
 
 @pytest.mark.parametrize(

@@ -178,13 +178,19 @@ async def advanced_logs_tester(
 
 
 @pytest.fixture(name="api_client_v2")
-async def fixture_api_client_v2(aiohttp_client, coresys: CoreSys) -> TestClient:
+async def fixture_api_client_v2(
+    aiohttp_client, coresys: CoreSys, request: pytest.FixtureRequest
+) -> TestClient:
     """Fixture for RestAPI client with v2 API enabled."""
     coresys.config.set_feature_flag(FeatureFlag.SUPERVISOR_V2_API, True)
+    request_from: str | None = getattr(request, "param", None)
 
     @web.middleware
     async def _security_middleware(request: web.Request, handler: web.RequestHandler):
-        request[REQUEST_FROM] = coresys.homeassistant
+        if request_from:
+            request[REQUEST_FROM] = coresys.apps.get(request_from, local_only=True)
+        else:
+            request[REQUEST_FROM] = coresys.homeassistant
         return await handler(request)
 
     api = RestAPI(coresys)

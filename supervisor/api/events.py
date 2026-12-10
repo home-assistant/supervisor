@@ -9,11 +9,13 @@ from ..const import STOPPING_STATES, BusEvent
 from ..coresys import CoreSysAttributes
 from ..utils.json import json_dumps
 from .const import WEBSOCKETS
+from .utils import require_home_assistant
 
 
 class APIEvents(CoreSysAttributes):
     """Handle the Supervisor event stream."""
 
+    @require_home_assistant
     async def events(self, request: web.Request) -> web.WebSocketResponse:
         """Send Supervisor events to the client until it disconnects."""
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
