@@ -14,13 +14,14 @@ import pytest
 from supervisor.api import RestAPI
 from supervisor.api.sockets import SocketRegistry
 from supervisor.apps.app import App
-from supervisor.const import CoreState
+from supervisor.const import CoreState, FeatureFlag
 from supervisor.coresys import CoreSys
 from supervisor.exceptions import (
     APISocketAlreadyRegisteredError,
     APISocketListenError,
     APISocketPrepareError,
 )
+from supervisor.homeassistant.const import WSEvent
 
 REGISTRY = web.AppKey("registry", SocketRegistry)
 
@@ -360,3 +361,27 @@ async def test_request_not_in_register_job(
     await sockets.register(coresys.homeassistant, path)
 
     assert await _get(path, "/is_job") == "False"
+
+
+async def test_api_streams_events_to_core(coresys: CoreSys, tmp_run_dir: Path):
+    """Test the API streams events to Core on its socket without a token."""
+    coresys.config.set_feature_flag(FeatureFlag.SUPERVISOR_V2_API, True)
+    await coresys.core.set_state(CoreState.RUNNING)
+    path = tmp_run_dir / "supervisor" / "core" / "supervisor.sock"
+    api = RestAPI(coresys)
+    with patch("supervisor.docker.supervisor.os") as os:
+        os.environ = {"SUPERVISOR_NAME": "hassio_supervisor"}
+        await api.load()
+    await api.start()
+
+    try:
+        async with (
+            ClientSession(connector=UnixConnector(path=str(path))) as session,
+            session.ws_connect("http://localhost/v2/events") as ws,
+        ):
+            coresys.homeassistant.websocket.supervisor_event(WSEvent.STORE_RELOADED)
+            message = await ws.receive_json(timeout=1)
+    finally:
+        await api.stop()
+
+    assert message == {"event": "store_reloaded", "data": {}}
