@@ -13,7 +13,6 @@ from sentry_sdk.integrations.dedupe import DedupeIntegration
 from sentry_sdk.integrations.excepthook import ExcepthookIntegration
 from sentry_sdk.integrations.logging import LoggingIntegration
 from sentry_sdk.integrations.threading import ThreadingIntegration
-from sentry_sdk.scrubber import DEFAULT_DENYLIST, EventScrubber
 
 from ..const import SUPERVISOR_VERSION
 from ..coresys import CoreSys
@@ -28,7 +27,6 @@ def init_sentry(coresys: CoreSys) -> None:
     """Initialize sentry client."""
     if not sentry_sdk.is_initialized():
         _LOGGER.info("Initializing Supervisor Sentry")
-        denylist = DEFAULT_DENYLIST + ["psk", "ssid", "ssids"]
         # Don't use AsyncioIntegration(). We commonly handle task exceptions
         # outside of tasks. This would cause exception we gracefully handle to
         # be captured by sentry.
@@ -37,7 +35,19 @@ def init_sentry(coresys: CoreSys) -> None:
             before_send=partial(filter_data, coresys),
             auto_enabling_integrations=False,
             default_integrations=False,
-            event_scrubber=EventScrubber(denylist=denylist),
+            # Keep message events grouped by message instead of by the
+            # executor thread stack trace they are captured from.
+            attach_stacktrace=False,
+            # Terms are matched as case-insensitive substrings on top of the
+            # SDK's built-in sensitive terms (token, password, key, ...).
+            data_collection={
+                "http_headers": {
+                    "request": {
+                        "mode": "denylist",
+                        "terms": ["psk", "ssid", "x-forwarded-for", "x-real-ip"],
+                    }
+                },
+            },
             integrations=[
                 AioHttpIntegration(
                     failed_request_status_codes=frozenset(range(500, 600))
@@ -52,7 +62,13 @@ def init_sentry(coresys: CoreSys) -> None:
                 DedupeIntegration(),
                 AtexitIntegration(),
                 ThreadingIntegration(),
-                LoggingIntegration(level=logging.INFO, event_level=logging.CRITICAL),
+                # level=None keeps log records from being sent as Sentry logs,
+                # which do not pass through before_send.
+                LoggingIntegration(
+                    level=None,
+                    breadcrumb_level=logging.INFO,
+                    event_level=logging.CRITICAL,
+                ),
             ],
             release=SUPERVISOR_VERSION,
             max_breadcrumbs=30,
