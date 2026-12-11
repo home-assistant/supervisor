@@ -11,7 +11,7 @@ import pytest
 import time_machine
 
 from supervisor.const import BusEvent, CoreState
-from supervisor.coresys import CoreSys
+from supervisor.coresys import CoreSys, CoreSysAttributes
 from supervisor.exceptions import (
     AudioUpdateError,
     HassioError,
@@ -797,7 +797,7 @@ async def test_job_cleanup(coresys: CoreSys):
     test.event.set()
     assert await run_task
 
-    assert coresys.jobs.jobs == []
+    assert not coresys.jobs.jobs
     assert test.job.done
 
 
@@ -870,7 +870,7 @@ async def test_job_skip_cleanup_removed_after_retention(coresys: CoreSys):
     assert delay == timedelta(hours=24).total_seconds()
 
     remove()
-    assert coresys.jobs.jobs == []
+    assert not coresys.jobs.jobs
 
     # Job removed in the meantime (e.g. through the API) is ignored
     remove()
@@ -1178,7 +1178,7 @@ async def test_job_always_removed_on_check_failure(coresys: CoreSys):
 
     with pytest.raises(JobException):
         await test.condition_check()
-    assert coresys.jobs.jobs == []
+    assert not coresys.jobs.jobs
 
     task = coresys.create_task(test.limit_check())
     await asyncio.sleep(0)
@@ -1651,7 +1651,7 @@ async def test_detach_runs_method_in_task(coresys: CoreSys):
 
     test.finish.set()
     assert await task == "done"
-    assert coresys.jobs.jobs == []
+    assert not coresys.jobs.jobs
 
 
 async def test_detach_refused_by_condition(coresys: CoreSys):
@@ -1693,7 +1693,7 @@ async def test_detach_refused_by_condition(coresys: CoreSys):
 
     await asyncio.sleep(0)
     assert test.calls == 0
-    assert coresys.jobs.jobs == []
+    assert not coresys.jobs.jobs
 
 
 async def test_detach_throttled(coresys: CoreSys):
@@ -1726,7 +1726,7 @@ async def test_detach_throttled(coresys: CoreSys):
     assert await test.execute() is None
     await asyncio.sleep(0)
     assert test.calls == 1
-    assert coresys.jobs.jobs == []
+    assert not coresys.jobs.jobs
 
 
 async def test_detach_reject_returns_running_task(coresys: CoreSys):
@@ -1767,7 +1767,7 @@ async def test_detach_reject_returns_running_task(coresys: CoreSys):
     assert second is not first
     await second
     assert test.calls == 2
-    assert coresys.jobs.jobs == []
+    assert not coresys.jobs.jobs
 
 
 async def test_detach_error_propagates_to_task(coresys: CoreSys):
@@ -1790,7 +1790,7 @@ async def test_detach_error_propagates_to_task(coresys: CoreSys):
     assert task is not None
     with pytest.raises(HassioError):
         await task
-    assert coresys.jobs.jobs == []
+    assert not coresys.jobs.jobs
 
 
 def test_detach_rejects_group_concurrency():
@@ -1829,7 +1829,7 @@ async def test_detach_from_within_job_starts_root_job(coresys: CoreSys):
     assert task is not None
     await task
     assert test.parent_id is None
-    assert coresys.jobs.jobs == []
+    assert not coresys.jobs.jobs
 
 
 async def test_detach_throttle_concurrent_calls(coresys: CoreSys):
@@ -1889,7 +1889,7 @@ async def test_detach_cancelled_task_releases_lock(coresys: CoreSys):
     with pytest.raises(asyncio.CancelledError):
         await first
 
-    assert coresys.jobs.jobs == []
+    assert not coresys.jobs.jobs
 
     second = await test.execute()
     assert second is not None
@@ -1898,7 +1898,7 @@ async def test_detach_cancelled_task_releases_lock(coresys: CoreSys):
     second.cancel()
     with pytest.raises(asyncio.CancelledError):
         await second
-    assert coresys.jobs.jobs == []
+    assert not coresys.jobs.jobs
 
 
 async def test_detach_drops_finished_task_reference(coresys: CoreSys):
@@ -2059,7 +2059,7 @@ async def test_scheduled_job_condition_failure_raises(coresys: CoreSys):
         await coresys.jobs.schedule_job(test.execute, JobSchedulerOptions())
 
     assert not executed
-    assert coresys.jobs.jobs == []
+    assert not coresys.jobs.jobs
 
 
 async def test_scheduled_job_not_started_raises(coresys: CoreSys):
@@ -2087,7 +2087,7 @@ async def test_scheduled_job_not_started_raises(coresys: CoreSys):
     with pytest.raises(JobStartException, match="was not started"):
         await coresys.jobs.schedule_job(test.execute, JobSchedulerOptions())
 
-    assert coresys.jobs.jobs == []
+    assert not coresys.jobs.jobs
 
 
 @pytest.mark.parametrize("detach", [False, True], ids=["regular", "declared_detach"])
@@ -2152,7 +2152,7 @@ async def test_scheduled_job_group_concurrency(coresys: CoreSys):
     test = TestClass(coresys)
     with pytest.raises(JobStartException, match="holds the group lock"):
         await test.schedule_nested()
-    assert coresys.jobs.jobs == []
+    assert not coresys.jobs.jobs
     assert test.active_job is None
 
     job, task = await coresys.jobs.schedule_job(test.execute, JobSchedulerOptions())
@@ -2267,3 +2267,121 @@ async def test_delayed_scheduled_job_rejection_is_logged(
 
     event.set()
     await task
+
+
+@pytest.mark.parametrize(
+    "state", [CoreState.STOPPING, CoreState.CLOSE], ids=["stopping", "close"]
+)
+async def test_job_refused_while_stopping(
+    coresys: CoreSys, state: CoreState, caplog: pytest.LogCaptureFixture
+):
+    """Test new jobs are refused once Supervisor is stopping."""
+
+    class TestClass(CoreSysAttributes):
+        """Test class."""
+
+        def __init__(self, coresys: CoreSys) -> None:
+            """Initialize the test class."""
+            self.coresys = coresys
+            self.calls: list[str] = []
+
+        @Job(name=f"test_job_refused_while_stopping_log_{uuid4().hex}")
+        async def execute_log(self) -> bool:
+            """Refusal is logged."""
+            self.calls.append("log")
+            return True
+
+        @Job(
+            name=f"test_job_refused_while_stopping_raise_{uuid4().hex}",
+            on_condition=JobException,
+        )
+        async def execute_raise(self) -> bool:
+            """Refusal raises."""
+            self.calls.append("raise")
+            return True
+
+        @Job(
+            name=f"test_job_refused_while_stopping_detached_{uuid4().hex}", detach=True
+        )
+        async def execute_detached(self) -> bool:
+            """Refusal happens in the detached task."""
+            self.calls.append("detached")
+            return True
+
+    test = TestClass(coresys)
+    await coresys.core.set_state(CoreState.RUNNING)
+    assert await test.execute_log()
+    assert await test.execute_raise()
+    assert await (await test.execute_detached())
+    assert test.calls == ["log", "raise", "detached"]
+
+    await coresys.core.set_state(state)
+    test.calls.clear()
+
+    assert await test.execute_log() is None
+    assert "blocked from execution, Supervisor is stopping" in caplog.text
+    with pytest.raises(JobException, match="Supervisor is stopping"):
+        await test.execute_raise()
+    assert await (await test.execute_detached()) is None
+
+    assert not test.calls
+    assert not coresys.jobs.jobs
+
+
+async def test_child_job_runs_while_stopping(coresys: CoreSys):
+    """Test a job running when Supervisor starts stopping can start child jobs."""
+
+    class TestClass(CoreSysAttributes):
+        """Test class."""
+
+        def __init__(self, coresys: CoreSys) -> None:
+            """Initialize the test class."""
+            self.coresys = coresys
+
+        @Job(name="test_child_job_runs_while_stopping_parent")
+        async def parent(self) -> bool:
+            """Enter stopping, then run a child job."""
+            await self.coresys.core.set_state(CoreState.STOPPING)
+            return await self.child()
+
+        @Job(name="test_child_job_runs_while_stopping_child")
+        async def child(self) -> bool:
+            """Run as child job."""
+            return True
+
+    test = TestClass(coresys)
+    await coresys.core.set_state(CoreState.RUNNING)
+
+    assert await test.parent() is True
+
+
+async def test_job_blocks_stop(coresys: CoreSys):
+    """Test the decorator passes on whether a stop waits for the job."""
+
+    class TestClass(CoreSysAttributes):
+        """Test class."""
+
+        def __init__(self, coresys: CoreSys) -> None:
+            """Initialize the test class."""
+            self.coresys = coresys
+
+        @Job(name="test_job_blocks_stop_default")
+        async def blocking(self) -> bool:
+            """Return whether a stop waits for the current job."""
+            return self.coresys.jobs.current.blocks_stop
+
+        @Job(name="test_job_blocks_stop_disabled", blocks_stop=False)
+        async def non_blocking(self) -> bool:
+            """Return whether a stop waits for the current job."""
+            return self.coresys.jobs.current.blocks_stop
+
+    test = TestClass(coresys)
+
+    assert await test.blocking() is True
+    assert await test.non_blocking() is False
+
+    job, task = await coresys.jobs.schedule_job(
+        test.non_blocking, JobSchedulerOptions()
+    )
+    assert await task is False
+    assert job.blocks_stop is False

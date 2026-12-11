@@ -188,6 +188,7 @@ class SupervisorJob:
     done: bool | None = field(init=False, default=None, on_setattr=_on_change)
     on_change: Callable[[SupervisorJob, Attribute, Any], None] | None = None
     internal: bool = field(default=False)
+    blocks_stop: bool = field(default=True)
     errors: list[SupervisorJobError] = field(
         init=False, factory=list, on_setattr=_on_change
     )
@@ -302,6 +303,9 @@ class JobManager(FileConfiguration, CoreSysAttributes):
         self._job_change_listeners: dict[
             str, list[Callable[[dict[str, Any]], None]]
         ] = {}
+        # Jobs waiting for running jobs to finish before a stop. They must
+        # not wait for each other.
+        self._stop_waiters: set[str] = set()
 
         # Ensure tasks created via CoreSys.create_task do not have a parent
         self.coresys.add_set_task_context_callback(_remove_current_job)
@@ -471,6 +475,85 @@ class JobManager(FileConfiguration, CoreSysAttributes):
                 self._job_change_listeners[job.uuid].remove(listener)
 
         return remove_listener
+
+    def _job_chain(self, job: SupervisorJob) -> list[SupervisorJob]:
+        """Return a job followed by its known ancestors."""
+        chain = [job]
+        while (parent_id := chain[-1].parent_id) and parent_id in self._jobs:
+            chain.append(self._jobs[parent_id])
+        return chain
+
+    def _jobs_blocking_stop(self) -> list[SupervisorJob]:
+        """Return running jobs a Supervisor stop would interrupt.
+
+        A job stands for its running child jobs, they end before it does.
+        """
+        blocking: dict[str, SupervisorJob] = {}
+        for job in self._jobs.values():
+            if job.done is not False:
+                continue
+            chain = self._job_chain(job)
+            if any(
+                not item.blocks_stop or item.uuid in self._stop_waiters
+                for item in chain
+            ):
+                continue
+            outermost = [item for item in chain if item.done is False][-1]
+            blocking[outermost.uuid] = outermost
+        return list(blocking.values())
+
+    async def wait_for_jobs_before_stop(self, timeout: float) -> bool:
+        """Wait for running jobs a Supervisor stop would interrupt.
+
+        Returns False if jobs were still running after the timeout. The job
+        calling this, its parents and other jobs waiting here are not waited
+        for. There is no await between the last look at the running jobs and
+        returning, so a caller which enters the STOPPING state right away
+        leaves no gap for a job to start in.
+        """
+        own_chain: set[str] = set()
+        if self.is_job:
+            own_chain = {job.uuid for job in self._job_chain(self.current)}
+        own_chain -= self._stop_waiters
+        self._stop_waiters |= own_chain
+
+        logged: set[str] = set()
+        try:
+            async with asyncio.timeout(timeout):
+                while blocking := self._jobs_blocking_stop():
+                    if new := {job.uuid for job in blocking} - logged:
+                        logged |= new
+                        _LOGGER.info(
+                            "Waiting for running job(s) to finish before stopping: %s",
+                            ", ".join(sorted({str(job.name) for job in blocking})),
+                        )
+                    finished = asyncio.Event()
+
+                    def _on_change(job_data: dict[str, Any], event=finished) -> None:
+                        if job_data["done"]:
+                            event.set()
+
+                    remove_listeners = [
+                        self.add_job_change_listener(job, _on_change)
+                        for job in blocking
+                    ]
+                    try:
+                        await finished.wait()
+                    finally:
+                        for remove_listener in remove_listeners:
+                            remove_listener()
+        except TimeoutError:
+            _LOGGER.warning(
+                "Job(s) still running after waiting %d seconds, stopping anyway: %s",
+                timeout,
+                ", ".join(
+                    sorted({str(job.name) for job in self._jobs_blocking_stop()})
+                ),
+            )
+            return False
+        finally:
+            self._stop_waiters -= own_chain
+        return True
 
     def get_job(self, uuid: str) -> SupervisorJob:
         """Return a job by uuid. Raises if it does not exist."""

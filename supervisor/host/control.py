@@ -24,6 +24,10 @@ HAOS_GRACEFUL_SHUTDOWN_MIN_VERSION = AwesomeVersion("18.0.dev20260527")
 
 TIMESYNCD_UNIT = "systemd-timesyncd.service"
 
+# How long a reboot or power off requested through Supervisor waits for
+# running jobs to finish. Once the host is tearing down there is no time left.
+POWER_WAIT_FOR_JOBS_TIMEOUT_SEC: float = 600.0
+
 
 class SystemControl(CoreSysAttributes):
     """Handle host power controls."""
@@ -72,6 +76,8 @@ class SystemControl(CoreSysAttributes):
         """Reboot host system."""
         self._check_dbus(HostFeature.REBOOT)
 
+        await self.sys_jobs.wait_for_jobs_before_stop(POWER_WAIT_FOR_JOBS_TIMEOUT_SEC)
+
         use_logind = self.sys_dbus.logind.is_connected
         _LOGGER.info(
             "Initialize host reboot using %s", "logind" if use_logind else "systemd"
@@ -89,6 +95,8 @@ class SystemControl(CoreSysAttributes):
     async def shutdown(self) -> None:
         """Shutdown host system."""
         self._check_dbus(HostFeature.SHUTDOWN)
+
+        await self.sys_jobs.wait_for_jobs_before_stop(POWER_WAIT_FOR_JOBS_TIMEOUT_SEC)
 
         use_logind = self.sys_dbus.logind.is_connected
         _LOGGER.info(

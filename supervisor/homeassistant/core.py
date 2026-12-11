@@ -187,6 +187,8 @@ class HomeAssistantCore(JobGroup):
         name="home_assistant_core_install_landing_page",
         on_condition=HomeAssistantJobError,
         concurrency=JobConcurrency.GROUP_REJECT,
+        # Retries without bound while offline, and starts over after a restart
+        blocks_stop=False,
     )
     async def install_landingpage(self) -> None:
         """Install a landing page."""
@@ -273,6 +275,9 @@ class HomeAssistantCore(JobGroup):
                 progress_allocation=1.0,
             )
         ],
+        # Retries without bound and waits for a Supervisor update itself. It
+        # starts over after a restart.
+        blocks_stop=False,
     )
     async def install(self) -> None:
         """Install Home Assistant Core."""
