@@ -281,6 +281,26 @@ async def test_update_apparmor(
         load_profile.assert_called_once()
 
 
+@pytest.mark.usefixtures("tmp_supervisor_data")
+async def test_update_apparmor_pauses_git(coresys: CoreSys, websession: MagicMock):
+    """Test git is paused while the AppArmor profile is loaded."""
+    websession.get = Mock(return_value=MockResponse())
+    git_paused: list[bool] = []
+
+    async def load_profile(*_) -> None:
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.1), coresys.store.git_exec.running():
+                pass
+        git_paused.append(True)
+
+    with patch.object(AppArmorControl, "load_profile", new=load_profile):
+        await coresys.supervisor.update_apparmor()
+
+    assert git_paused == [True]
+    async with asyncio.timeout(1), coresys.store.git_exec.running():
+        pass
+
+
 async def test_update_apparmor_error(
     coresys: CoreSys, websession: MagicMock, tmp_supervisor_data
 ):

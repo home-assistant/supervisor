@@ -173,7 +173,10 @@ class Supervisor(CoreSysAttributes):
         try:
             profile_file = await self.sys_run_in_executor(write_profile)
 
-            await self.sys_host.apparmor.load_profile("hassio-supervisor", profile_file)
+            async with self.sys_store.git_exec.paused():
+                await self.sys_host.apparmor.load_profile(
+                    "hassio-supervisor", profile_file
+                )
 
         except OSError as err:
             self.sys_resolution.check_oserror(err)

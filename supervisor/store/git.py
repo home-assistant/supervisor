@@ -1,8 +1,9 @@
 """Init file for Supervisor app Git."""
 
 import asyncio
+from collections.abc import AsyncGenerator
 import configparser
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 import functools as ft
 import logging
 from pathlib import Path
@@ -24,6 +25,47 @@ from ..utils import directory_missing_or_empty, remove_folder
 from .validate import RE_REPOSITORY
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
+
+GIT_IDLE_TIMEOUT = 60
+
+
+class GitExecGuard:
+    """Keep git from being executed while the Supervisor AppArmor profile is replaced.
+
+    The kernel denies exec into a child profile, which git runs in, while its
+    parent profile is being replaced.
+    """
+
+    def __init__(self) -> None:
+        """Initialize git exec guard."""
+        self._lock: asyncio.Lock = asyncio.Lock()
+        self._idle: asyncio.Event = asyncio.Event()
+        self._idle.set()
+        self._running: int = 0
+
+    @asynccontextmanager
+    async def running(self) -> AsyncGenerator[None]:
+        """Run git operations, waiting first if git is paused."""
+        async with self._lock:
+            self._running += 1
+            self._idle.clear()
+        try:
+            yield
+        finally:
+            self._running -= 1
+            if not self._running:
+                self._idle.set()
+
+    @asynccontextmanager
+    async def paused(self) -> AsyncGenerator[None]:
+        """Hold off new git operations once the running ones have finished."""
+        async with self._lock:
+            try:
+                async with asyncio.timeout(GIT_IDLE_TIMEOUT):
+                    await self._idle.wait()
+            except TimeoutError:
+                _LOGGER.warning("Git operations still running, not waiting any longer")
+            yield
 
 
 class GitRepo(CoreSysAttributes):
@@ -79,7 +121,7 @@ class GitRepo(CoreSysAttributes):
                 raise StoreGitError from err
 
         # Fix possible corruption
-        async with self.lock:
+        async with self.lock, self.sys_store.git_exec.running():
             _LOGGER.debug("Integrity check app %s repository", self.path)
             await self.sys_run_in_executor(self._sync_origin_remote_url_and_fsck, repo)
 
@@ -197,14 +239,15 @@ class GitRepo(CoreSysAttributes):
 
         try:
             _LOGGER.info("Cloning app %s repository from %s", path, self.url)
-            self.repo = await self.sys_run_in_executor(
-                ft.partial(
-                    git.Repo.clone_from,
-                    self.url,
-                    str(path),
-                    **git_args,  # type: ignore
+            async with self.sys_store.git_exec.running():
+                self.repo = await self.sys_run_in_executor(
+                    ft.partial(
+                        git.Repo.clone_from,
+                        self.url,
+                        str(path),
+                        **git_args,  # type: ignore
+                    )
                 )
-            )
 
         except (
             git.InvalidGitRepositoryError,
@@ -231,7 +274,7 @@ class GitRepo(CoreSysAttributes):
 
         repo: git.Repo = self.repo
 
-        async with self.lock:
+        async with self.lock, self.sys_store.git_exec.running():
             _LOGGER.info("Update app %s repository from %s", self.path, self.url)
             with suppress(StoreGitRemoteURLUpdateError):
                 await self.sys_run_in_executor(self._sync_origin_remote_url, repo)
