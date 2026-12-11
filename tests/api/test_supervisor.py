@@ -467,7 +467,7 @@ async def test_api_progress_updates_supervisor_update(
             Updater, "image_supervisor", new=PropertyMock(return_value="supervisor")
         ),
         patch.object(Supervisor, "update_apparmor"),
-        patch.object(Core, "stop"),
+        patch.object(Core, "graceful_stop"),
     ):
         resp = await api_client.post(f"{prefix}/supervisor/update")
 

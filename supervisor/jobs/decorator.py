@@ -8,7 +8,7 @@ from functools import wraps
 import logging
 from typing import Any, cast
 
-from ..const import CoreState
+from ..const import STOPPING_STATES, CoreState
 from ..coresys import CoreSys, CoreSysAttributes
 from ..exceptions import (
     HassioError,
@@ -53,6 +53,7 @@ class Job(CoreSysAttributes):
         child_job_syncs: list[ChildJobSyncFilter] | None = None,
         *,
         detach: bool = False,
+        blocks_stop: bool = True,
     ):  # pylint: disable=too-many-positional-arguments
         """Initialize the Job decorator.
 
@@ -68,6 +69,7 @@ class Job(CoreSysAttributes):
             internal (bool): Whether the job is internal (not exposed through the Supervisor API). Defaults to False.
             child_job_syncs (list[ChildJobSyncFilter] | None): Use if jobs progress should be kept in sync with progress of one or more of its child jobs.
             detach (bool): Run the method in a separate task once conditions, concurrency and throttling allow it. The call then returns the task, or None if the job was refused. With REJECT concurrency a direct call while the job runs returns the running task, so callers join a run in progress; a call through `JobManager.schedule_job` rejects instead. Not supported with group concurrency.
+            blocks_stop (bool): Whether a graceful Supervisor stop waits for the job to finish. Defaults to True. Set to False for a job which retries without bound or waits for a Supervisor update itself, and which can be interrupted safely.
 
         Raises:
             RuntimeError: If job name is not unique, or required throttle parameters are missing for the selected throttle policy.
@@ -89,6 +91,7 @@ class Job(CoreSysAttributes):
         self._internal = internal
         self._child_job_syncs = child_job_syncs
         self._detach = detach
+        self._blocks_stop = blocks_stop
         self._detached_task: asyncio.Task[Any] | None = None
 
         self.concurrency = concurrency
@@ -277,6 +280,7 @@ class Job(CoreSysAttributes):
                 job = _job__use_existing
                 job.name = self.name
                 job.internal = self._internal
+                job.blocks_stop = self._blocks_stop
                 job.child_job_syncs = self._child_job_syncs
                 if job_group:
                     job.reference = job_group.job_reference
@@ -290,6 +294,7 @@ class Job(CoreSysAttributes):
                     child_job_syncs=self._child_job_syncs,
                     parent_id=None if detach else DEFAULT,
                 )
+                job.blocks_stop = self._blocks_stop
 
             cleanup = (
                 self.cleanup
@@ -305,6 +310,16 @@ class Job(CoreSysAttributes):
 
             async def execute() -> Any:
                 """Run the method within the started job."""
+                # No await between this check and the job start: a stop
+                # waiting for running jobs either sees this job running or
+                # has it refused here. Child jobs belong to a running job.
+                if job.parent_id is None and self.sys_core.state in STOPPING_STATES:
+                    return self._handle_job_condition_exception(
+                        JobConditionException(
+                            f"'{method.__qualname__}' blocked from execution, Supervisor is stopping"
+                        )
+                    )
+
                 with job.start():
                     try:
                         return await method(obj, *args, **kwargs)
