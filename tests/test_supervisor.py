@@ -281,6 +281,36 @@ async def test_update_apparmor(
         load_profile.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    ("stored_profile", "known_profiles", "load_calls"),
+    [
+        pytest.param("profile", {"hassio-supervisor"}, 0, id="unchanged"),
+        pytest.param("old profile", {"hassio-supervisor"}, 1, id="changed"),
+        pytest.param("profile", set(), 1, id="not_loaded"),
+    ],
+)
+@pytest.mark.usefixtures("tmp_supervisor_data")
+async def test_update_apparmor_skips_unchanged_profile(
+    coresys: CoreSys,
+    websession: MagicMock,
+    stored_profile: str,
+    known_profiles: set[str],
+    load_calls: int,
+):
+    """Test the AppArmor profile is only reloaded if it changed."""
+    websession.get = Mock(return_value=MockResponse(text="profile"))
+    coresys.config.path_apparmor.mkdir(parents=True, exist_ok=True)
+    (coresys.config.path_apparmor / "hassio-supervisor").write_text(
+        stored_profile, encoding="utf-8"
+    )
+    coresys.host.apparmor._profiles = known_profiles  # pylint: disable=protected-access
+
+    with patch.object(AppArmorControl, "load_profile") as load_profile:
+        await coresys.supervisor.update_apparmor()
+
+    assert load_profile.call_count == load_calls
+
+
 async def test_update_apparmor_error(
     coresys: CoreSys, websession: MagicMock, tmp_supervisor_data
 ):

@@ -160,6 +160,21 @@ class Supervisor(CoreSysAttributes):
                 _LOGGER.error,
             ) from err
 
+        def profile_unchanged() -> bool:
+            profile = Path(self.sys_config.path_apparmor, "hassio-supervisor")
+            try:
+                return profile.read_text(encoding="utf-8") == data
+            except OSError, ValueError:
+                return False
+
+        # Replacing a loaded profile briefly denies exec into its child
+        # profiles (git), so only reload if the profile changed.
+        if self.sys_host.apparmor.exists(
+            "hassio-supervisor"
+        ) and await self.sys_run_in_executor(profile_unchanged):
+            _LOGGER.info("AppArmor profile is unchanged, skipping reload")
+            return
+
         # Load
         temp_dir: TemporaryDirectory | None = None
 
