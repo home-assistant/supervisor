@@ -482,6 +482,37 @@ async def test_supervisor_updated(coresys: CoreSys):
         assert await test.execute()
 
 
+async def test_supervisor_not_updating(coresys: CoreSys):
+    """Test the supervisor not updating decorator."""
+
+    class TestClass:
+        """Test class."""
+
+        def __init__(self, coresys: CoreSys):
+            """Initialize the test class."""
+            self.coresys = coresys
+
+        @Job(
+            name="test_supervisor_not_updating_execute",
+            conditions=[JobCondition.SUPERVISOR_NOT_UPDATING],
+        )
+        async def execute(self) -> bool:
+            """Execute the class method."""
+            return True
+
+    test = TestClass(coresys)
+    assert not coresys.supervisor.updating
+    assert await test.execute()
+
+    with patch.object(
+        type(coresys.supervisor), "updating", new=PropertyMock(return_value=True)
+    ):
+        assert not await test.execute()
+
+        coresys.jobs.ignore_conditions = [JobCondition.SUPERVISOR_NOT_UPDATING]
+        assert await test.execute()
+
+
 async def test_plugins_updated(coresys: CoreSys):
     """Test the plugins updated decorator."""
 
