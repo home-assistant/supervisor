@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Coroutine, Generator
+from collections.abc import Callable, Collection, Coroutine, Generator
 from contextlib import contextmanager, suppress
 from contextvars import Context, ContextVar, Token
 from dataclasses import dataclass
@@ -471,6 +471,30 @@ class JobManager(FileConfiguration, CoreSysAttributes):
                 self._job_change_listeners[job.uuid].remove(listener)
 
         return remove_listener
+
+    async def wait_for_jobs(self, names: Collection[str]) -> None:
+        """Wait until no job with one of the given names is running."""
+        while running := [
+            job for job in self.jobs if job.done is False and job.name in names
+        ]:
+            _LOGGER.info(
+                "Waiting for running job(s) to finish: %s",
+                ", ".join(sorted({str(job.name) for job in running})),
+            )
+            finished = asyncio.Event()
+
+            def _on_change(job_data: dict[str, Any], event=finished) -> None:
+                if job_data["done"]:
+                    event.set()
+
+            remove_listeners = [
+                self.add_job_change_listener(job, _on_change) for job in running
+            ]
+            try:
+                await finished.wait()
+            finally:
+                for remove_listener in remove_listeners:
+                    remove_listener()
 
     def get_job(self, uuid: str) -> SupervisorJob:
         """Return a job by uuid. Raises if it does not exist."""
