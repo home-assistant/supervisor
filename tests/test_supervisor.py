@@ -260,6 +260,37 @@ async def test_update_returns_running_task_for_concurrent_call(coresys: CoreSys)
         await first_task
 
 
+async def test_updating_while_update_runs(coresys: CoreSys):
+    """Test updating is only set while the Supervisor update job runs."""
+    # pylint: disable-next=protected-access
+    coresys.updater._data.setdefault("image", {})["supervisor"] = (
+        "ghcr.io/home-assistant/aarch64-hassio-supervisor"
+    )
+    install_started = asyncio.Event()
+    install_finish = asyncio.Event()
+
+    async def install(*args, **kwargs):
+        install_started.set()
+        await install_finish.wait()
+
+    assert not coresys.supervisor.updating
+    with (
+        patch.object(DockerSupervisor, "install", side_effect=install),
+        patch.object(DockerSupervisor, "update_start_tag"),
+        patch.object(type(coresys.supervisor), "update_apparmor"),
+        patch.object(type(coresys.core), "stop"),
+    ):
+        task = await coresys.supervisor.update(AwesomeVersion("1.0"))
+        assert task
+        await install_started.wait()
+        assert coresys.supervisor.updating
+
+        install_finish.set()
+        await task
+
+    assert not coresys.supervisor.updating
+
+
 @pytest.mark.parametrize(
     "channel", [UpdateChannel.STABLE, UpdateChannel.BETA, UpdateChannel.DEV]
 )

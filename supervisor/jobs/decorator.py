@@ -489,6 +489,15 @@ class Job(CoreSysAttributes):
             raise JobConditionException(
                 f"'{method_name}' blocked from execution, supervisor needs to be updated first"
             )
+
+        if (
+            JobCondition.SUPERVISOR_NOT_UPDATING in used_conditions
+            and coresys.sys_supervisor.updating
+        ):
+            raise JobConditionException(
+                f"'{method_name}' blocked from execution, supervisor update is in progress"
+            )
+
         if (
             JobCondition.ARCHITECTURE_SUPPORTED in used_conditions
             and UnsupportedReason.SYSTEM_ARCHITECTURE
