@@ -2,13 +2,15 @@
 
 import asyncio
 import errno
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, Mock, PropertyMock, patch
 
 from aiohttp import ClientTimeout
 from aiohttp.client_exceptions import ClientError
 from awesomeversion import AwesomeVersion
 import pytest
 
+from supervisor.config import CoreConfig
 from supervisor.const import BusEvent, CoreState, UpdateChannel
 from supervisor.coresys import CoreSys
 from supervisor.docker.supervisor import DockerSupervisor
@@ -293,19 +295,22 @@ async def test_update_apparmor(
 async def test_update_apparmor_skips_unchanged_profile(
     coresys: CoreSys,
     websession: MagicMock,
+    tmp_path: Path,
     stored_profile: str,
     known_profiles: set[str],
     load_calls: int,
 ):
     """Test the AppArmor profile is only reloaded if it changed."""
     websession.get = Mock(return_value=MockResponse(text="profile"))
-    coresys.config.path_apparmor.mkdir(parents=True, exist_ok=True)
-    (coresys.config.path_apparmor / "hassio-supervisor").write_text(
-        stored_profile, encoding="utf-8"
-    )
+    (tmp_path / "hassio-supervisor").write_text(stored_profile, encoding="utf-8")
     coresys.host.apparmor._profiles = known_profiles  # pylint: disable=protected-access
 
-    with patch.object(AppArmorControl, "load_profile") as load_profile:
+    with (
+        patch.object(
+            CoreConfig, "path_apparmor", new=PropertyMock(return_value=tmp_path)
+        ),
+        patch.object(AppArmorControl, "load_profile") as load_profile,
+    ):
         await coresys.supervisor.update_apparmor()
 
     assert load_profile.call_count == load_calls
