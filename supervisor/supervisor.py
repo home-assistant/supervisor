@@ -32,7 +32,7 @@ from .exceptions import (
     SupervisorUpdateError,
 )
 from .jobs import ChildJobSyncFilter
-from .jobs.const import JobConcurrency, JobCondition
+from .jobs.const import JOBS_BLOCKING_SUPERVISOR_STOP, JobConcurrency, JobCondition
 from .jobs.decorator import Job
 from .resolution.const import ContextType, IssueType
 from .utils.sentry import async_capture_exception
@@ -44,6 +44,9 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 # again. The interval shrinks while we're offline so recovery is quick.
 _CONNECTIVITY_MIN_INTERVAL_CONNECTED_SEC: float = 600.0
 _CONNECTIVITY_MIN_INTERVAL_DISCONNECTED_SEC: float = 5.0
+
+# Upper bound so a hung job cannot keep Supervisor from updating or restarting
+_STOP_WAIT_FOR_JOBS_TIMEOUT_SEC: float = 1800.0
 
 
 class Supervisor(CoreSysAttributes):
@@ -253,7 +256,18 @@ class Supervisor(CoreSysAttributes):
         self.sys_config.image = image
         await self.sys_config.save_data()
 
+        await self._wait_for_jobs_before_stop()
         self.sys_create_task(self.sys_core.stop())
+
+    async def _wait_for_jobs_before_stop(self) -> None:
+        """Let running jobs finish which a Supervisor stop would leave half-done."""
+        try:
+            async with asyncio.timeout(_STOP_WAIT_FOR_JOBS_TIMEOUT_SEC):
+                await self.sys_jobs.wait_for_jobs(JOBS_BLOCKING_SUPERVISOR_STOP)
+        except TimeoutError:
+            _LOGGER.warning(
+                "Timeout waiting for running jobs to finish, stopping Supervisor anyway"
+            )
 
     @Job(
         name="supervisor_auto_update",
@@ -295,6 +309,7 @@ class Supervisor(CoreSysAttributes):
     )
     async def restart(self) -> None:
         """Restart Supervisor soft."""
+        await self._wait_for_jobs_before_stop()
         self.sys_core.exit_code = 100
         stopping = asyncio.Event()
         self.sys_create_task(self.sys_core.stop(stopping_complete=stopping))

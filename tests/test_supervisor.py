@@ -18,6 +18,7 @@ from supervisor.exceptions import (
     SupervisorUpdateError,
 )
 from supervisor.host.apparmor import AppArmorControl
+from supervisor.jobs import SupervisorJob
 from supervisor.resolution.const import ContextType, IssueType
 from supervisor.resolution.data import Issue
 
@@ -258,6 +259,98 @@ async def test_update_returns_running_task_for_concurrent_call(coresys: CoreSys)
 
         install_finish.set()
         await first_task
+
+
+async def _run_job_until(job: SupervisorJob, release: asyncio.Event) -> None:
+    """Keep a job running until released."""
+    with job.start():
+        await release.wait()
+
+
+async def test_update_waits_for_running_job_before_stop(coresys: CoreSys):
+    """Test update only stops Supervisor once a running Core update is done."""
+    # pylint: disable-next=protected-access
+    coresys.updater._data.setdefault("image", {})["supervisor"] = (
+        "ghcr.io/home-assistant/aarch64-hassio-supervisor"
+    )
+    core_update = coresys.jobs.new_job("home_assistant_core_update")
+    release = asyncio.Event()
+    job_task = coresys.create_task(_run_job_until(core_update, release))
+    await asyncio.sleep(0)
+
+    with (
+        patch.object(DockerSupervisor, "install") as install,
+        patch.object(DockerSupervisor, "update_start_tag"),
+        patch.object(type(coresys.supervisor), "update_apparmor"),
+        patch.object(type(coresys.core), "stop") as stop,
+    ):
+        task = await coresys.supervisor.update(AwesomeVersion("1.0"))
+        assert task
+        await asyncio.sleep(0.1)
+        install.assert_called_once()
+        assert not task.done()
+        stop.assert_not_called()
+
+        release.set()
+        await job_task
+        await task
+        stop.assert_called_once()
+
+
+async def test_update_stops_after_wait_for_jobs_timeout(
+    coresys: CoreSys, caplog: pytest.LogCaptureFixture
+):
+    """Test update stops Supervisor anyway if a running job does not finish."""
+    # pylint: disable-next=protected-access
+    coresys.updater._data.setdefault("image", {})["supervisor"] = (
+        "ghcr.io/home-assistant/aarch64-hassio-supervisor"
+    )
+    core_update = coresys.jobs.new_job("home_assistant_core_update")
+    release = asyncio.Event()
+    job_task = coresys.create_task(_run_job_until(core_update, release))
+    await asyncio.sleep(0)
+
+    with (
+        patch.object(DockerSupervisor, "install"),
+        patch.object(DockerSupervisor, "update_start_tag"),
+        patch.object(type(coresys.supervisor), "update_apparmor"),
+        patch.object(type(coresys.core), "stop") as stop,
+        patch("supervisor.supervisor._STOP_WAIT_FOR_JOBS_TIMEOUT_SEC", 0.01),
+    ):
+        task = await coresys.supervisor.update(AwesomeVersion("1.0"))
+        assert task
+        await task
+        stop.assert_called_once()
+
+    assert "Timeout waiting for running jobs to finish" in caplog.text
+    assert core_update.done is False
+    release.set()
+    await job_task
+
+
+async def test_restart_waits_for_running_job_before_stop(coresys: CoreSys):
+    """Test restart only stops Supervisor once a running Core update is done."""
+    await coresys.core.set_state(CoreState.RUNNING)
+    core_update = coresys.jobs.new_job("home_assistant_core_update")
+    release = asyncio.Event()
+    job_task = coresys.create_task(_run_job_until(core_update, release))
+    await asyncio.sleep(0)
+
+    async def stop(*, stopping_complete: asyncio.Event) -> None:
+        stopping_complete.set()
+
+    with patch.object(type(coresys.core), "stop", side_effect=stop) as mock_stop:
+        restart_task = coresys.create_task(coresys.supervisor.restart())
+        await asyncio.sleep(0.1)
+        assert not restart_task.done()
+        mock_stop.assert_not_called()
+        assert coresys.core.exit_code == 0
+
+        release.set()
+        await job_task
+        await restart_task
+        mock_stop.assert_called_once()
+        assert coresys.core.exit_code == 100
 
 
 @pytest.mark.parametrize(
