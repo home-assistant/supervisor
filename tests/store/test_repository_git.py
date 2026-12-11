@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import configparser
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
@@ -262,3 +263,52 @@ async def test_git_pull_missing_origin_remote(coresys: CoreSys, tmp_path: Path):
     # Verify reset suggestion was created
     assert len(coresys.resolution.suggestions) == 1
     assert coresys.resolution.suggestions[0].type == SuggestionType.EXECUTE_RESET
+
+
+async def test_git_pull_waits_while_git_is_paused(coresys: CoreSys, tmp_path: Path):
+    """Test pull does not run git until git is no longer paused."""
+    repo = GitRepo(coresys, tmp_path, REPO_URL)
+    mock_repo = MagicMock()
+    mock_repo.remotes.__iter__.return_value = []
+    mock_repo.active_branch.name = "main"
+    mock_repo.commit.return_value = "abcdef0"
+    repo.repo = mock_repo
+
+    async with coresys.store.git_exec.paused():
+        pull = asyncio.create_task(repo.pull.__wrapped__(repo))
+        await asyncio.sleep(0.1)
+        mock_repo.git.ls_remote.assert_not_called()
+
+    assert await pull is False
+    mock_repo.git.ls_remote.assert_called_once()
+
+
+async def test_git_pause_waits_for_running_git(coresys: CoreSys):
+    """Test pausing git waits until running git operations have finished."""
+    guard = coresys.store.git_exec
+    paused = asyncio.Event()
+
+    async def pause() -> None:
+        async with guard.paused():
+            paused.set()
+
+    async with guard.running(), guard.running():
+        task = asyncio.create_task(pause())
+        await asyncio.sleep(0.1)
+        assert not paused.is_set()
+
+    await task
+    assert paused.is_set()
+
+
+async def test_git_pause_gives_up_waiting_for_running_git(
+    coresys: CoreSys, caplog: pytest.LogCaptureFixture
+):
+    """Test pausing git does not wait forever for running git operations."""
+    guard = coresys.store.git_exec
+
+    with patch("supervisor.store.git.GIT_IDLE_TIMEOUT", 0):
+        async with guard.running(), guard.paused():
+            pass
+
+    assert "Git operations still running" in caplog.text
