@@ -1071,10 +1071,14 @@ class BackupManager(FileConfiguration, JobGroup):
         conditions=[JobCondition.FROZEN],
         on_condition=BackupJobError,
         internal=True,
-        concurrency=JobConcurrency.GROUP_REJECT,
+        concurrency=JobConcurrency.GROUP_QUEUE,
     )
-    async def thaw_all(self) -> None:
-        """Signal thaw task to begin unfreezing the system."""
+    async def _signal_thaw(self) -> None:
+        """Signal thaw task to begin unfreezing the system.
+
+        Queues behind a freeze which is still in progress, so that everything
+        the freeze started has finished before it gets undone.
+        """
         if not self._thaw_task:
             raise BackupError(
                 "Freeze was not initiated by freeze API, cannot thaw this way"
@@ -1082,3 +1086,25 @@ class BackupManager(FileConfiguration, JobGroup):
 
         self._thaw_event.set()
         await self._thaw_task
+
+    async def thaw_all(self) -> None:
+        """Begin unfreezing the system after a freeze initiated by freeze_all.
+
+        A thaw requested while the freeze is still in progress waits for the
+        freeze to finish first.
+        """
+        # A backup or restore puts the system in freeze state and holds the
+        # job group as well. Fail right away rather than queue behind it.
+        freeze_all_running = (
+            self.active_job is not None and self.active_job.name == JOB_FREEZE_ALL
+        )
+        if (
+            self.sys_core.state == CoreState.FREEZE
+            and not freeze_all_running
+            and not self._thaw_task
+        ):
+            raise BackupError(
+                "Freeze was not initiated by freeze API, cannot thaw this way"
+            )
+
+        await self._signal_thaw()

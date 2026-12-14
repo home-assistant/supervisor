@@ -1991,6 +1991,77 @@ async def test_cannot_manually_thaw_normal_freeze(coresys: CoreSys):
         await coresys.backups.thaw_all()
 
 
+@pytest.mark.usefixtures("tmp_supervisor_data", "path_extern")
+async def test_thaw_during_freeze_waits_for_freeze(
+    coresys: CoreSys, ha_ws_client: AsyncMock
+):
+    """Test a thaw requested while the freeze is in progress waits for it."""
+    await coresys.core.set_state(CoreState.RUNNING)
+    coresys.hardware.disk.get_disk_free_space = lambda x: 5000
+    ha_ws_client.ha_version = AwesomeVersion("2022.1.0")
+
+    begin_backup_started = asyncio.Event()
+    finish_begin_backup = asyncio.Event()
+    calls: list[str] = []
+
+    async def mock_begin_backup(*_) -> None:
+        calls.append("begin_backup started")
+        begin_backup_started.set()
+        await finish_begin_backup.wait()
+        calls.append("begin_backup done")
+
+    async def mock_end_backup(*_) -> None:
+        calls.append("end_backup")
+
+    with (
+        patch.object(HomeAssistant, "begin_backup", new=mock_begin_backup),
+        patch.object(HomeAssistant, "end_backup", new=mock_end_backup),
+    ):
+        freeze_task = asyncio.create_task(coresys.backups.freeze_all())
+        await begin_backup_started.wait()
+
+        # Thaw is neither rejected nor does it undo a freeze still in progress
+        thaw_task = asyncio.create_task(coresys.backups.thaw_all())
+        await asyncio.sleep(0.01)
+        assert not thaw_task.done()
+        assert calls == ["begin_backup started"]
+        assert coresys.core.state == CoreState.FREEZE
+
+        finish_begin_backup.set()
+        await freeze_task
+        await thaw_task
+
+    assert calls == ["begin_backup started", "begin_backup done", "end_backup"]
+    assert coresys.core.state == CoreState.RUNNING
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data", "path_extern")
+async def test_thaw_during_backup_fails_immediately(coresys: CoreSys):
+    """Test a thaw requested during a normal backup does not wait for the backup."""
+    await coresys.core.set_state(CoreState.RUNNING)
+    coresys.hardware.disk.get_disk_free_space = lambda x: 5000
+
+    backup_started = asyncio.Event()
+    finish_backup = asyncio.Event()
+
+    async def mock_do_backup(*_, **__) -> None:
+        await coresys.core.set_state(CoreState.FREEZE)
+        backup_started.set()
+        await finish_backup.wait()
+        await coresys.core.set_state(CoreState.RUNNING)
+
+    with patch.object(BackupManager, "_do_backup", new=mock_do_backup):
+        backup_task = asyncio.create_task(coresys.backups.do_backup_full())
+        await backup_started.wait()
+        assert coresys.core.state == CoreState.FREEZE
+
+        with pytest.raises(BackupError, match="not initiated by freeze API"):
+            await asyncio.wait_for(coresys.backups.thaw_all(), timeout=1)
+
+        finish_backup.set()
+        await backup_task
+
+
 @pytest.mark.usefixtures("supervisor_internet", "tmp_supervisor_data", "path_extern")
 async def test_restore_only_reloads_ingress_on_change(
     coresys: CoreSys, install_app_ssh: App
