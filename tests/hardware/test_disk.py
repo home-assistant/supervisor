@@ -300,6 +300,17 @@ def test_try_get_emmc_life_time(coresys, tmp_path):
     assert value == 10.0
 
 
+async def test_get_disk_life_time_not_a_mount_point(
+    coresys: CoreSys, caplog: pytest.LogCaptureFixture
+):
+    """Test a path that is not a mount point, such as a device path, is reported."""
+    with patch("supervisor.hardware.disk.Path.read_text", return_value=MOCK_MOUNTINFO):
+        lifetime = await coresys.hardware.disk.get_disk_life_time("/dev/nvme0n1p8")
+
+    assert lifetime is None
+    assert "/dev/nvme0n1p8 is not a mount point" in caplog.text
+
+
 def test_get_dir_structure_sizes_ebadmsg_error(coresys, tmp_path):
     """Test directory structure size calculation with EBADMSG error."""
     # Create a test directory structure

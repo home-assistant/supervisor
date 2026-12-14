@@ -28,10 +28,7 @@ class CheckDiskLifetime(CheckBase):
         if not self.sys_dbus.agent.datadisk.current_device:
             return False
 
-        # Check disk lifetime
-        lifetime = await self.sys_hardware.disk.get_disk_life_time(
-            self.sys_dbus.agent.datadisk.current_device
-        )
+        lifetime = await self.sys_host.info.disk_life_time()
 
         # Issue still exists if lifetime is >= 90%
         return lifetime is not None and lifetime >= 90
