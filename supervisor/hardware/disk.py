@@ -21,6 +21,9 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 _MOUNTINFO: Path = Path("/proc/self/mountinfo")
 _BLOCK_DEVICE_CLASS = "/sys/class/block/{}"
 _BLOCK_DEVICE_EMMC_LIFE_TIME = "/sys/block/{}/device/life_time"
+_BLOCK_DEVICE_STAT = "/sys/block/{}/stat"
+_BLOCK_DEVICE_SIZE = "/sys/block/{}/size"
+_BLOCK_DEVICE_ROTATIONAL = "/sys/block/{}/queue/rotational"
 _DEVICE_PATH = "/dev/{}"
 
 
@@ -316,4 +319,44 @@ class HwDisk(CoreSysAttributes):
         # Else try to get lifetime information for eMMC devices. Other types of devices will return None
         return await self.sys_run_in_executor(
             self._try_get_emmc_life_time, mount_source_device_name
+        )
+
+    def _try_get_full_disk_writes(self, device_name: str) -> float | None:
+        """Get how many times the whole flash disk was written since boot.
+
+        Must be run in executor.
+        """
+        try:
+            if (
+                Path(_BLOCK_DEVICE_ROTATIONAL.format(device_name))
+                .read_text(encoding="utf-8")
+                .strip()
+                != "0"
+            ):
+                return None
+            # Field 7 is sectors written; sysfs counts in 512-byte sectors
+            written = int(
+                Path(_BLOCK_DEVICE_STAT.format(device_name))
+                .read_text(encoding="utf-8")
+                .split()[6]
+            )
+            size = int(
+                Path(_BLOCK_DEVICE_SIZE.format(device_name)).read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError, IndexError) as err:
+            _LOGGER.debug("Unable to read write stats of %s: %s", device_name, err)
+            return None
+
+        return written / size if size else None
+
+    async def get_disk_full_writes(self, path: str | Path) -> float | None:
+        """Return how many times the flash disk holding path was written since boot."""
+        mount_source_device_name = await self.sys_run_in_executor(
+            self._get_mount_source_device_name, path
+        )
+        if mount_source_device_name is None:
+            return None
+
+        return await self.sys_run_in_executor(
+            self._try_get_full_disk_writes, mount_source_device_name
         )

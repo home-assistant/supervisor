@@ -20,6 +20,12 @@ JOB_RUN_AUTOFIX = "resolution_fixup_run_autofix"
 MINIMUM_FREE_SPACE_THRESHOLD = 2
 MINIMUM_FULL_BACKUPS = 2
 
+# Flash disks (eMMC, SSD) wear out within a few years above this many
+# full-disk writes per day, averaged since boot
+HIGH_DISK_WRITES_PER_DAY = 1.0
+# Average over at least a day so boot, update and backup bursts even out
+HIGH_DISK_WRITES_MIN_UPTIME = 86400
+
 DNS_CHECK_HOST = "_checkdns.home-assistant.io"
 DNS_ERROR_NO_DATA = 1
 
@@ -109,6 +115,7 @@ class IssueType(StrEnum):
     DOCKER_RATELIMIT = "docker_ratelimit"
     FATAL_ERROR = "fatal_error"
     FREE_SPACE = "free_space"
+    HIGH_DISK_WRITES = "high_disk_writes"
     IPV4_CONNECTION_PROBLEM = "ipv4_connection_problem"
     MISSING_IMAGE = "missing_image"
     MOUNT_FAILED = "mount_failed"

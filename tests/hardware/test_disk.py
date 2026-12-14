@@ -426,3 +426,45 @@ async def test_dir_walker_oserror_reporting_can_be_gated(coresys: CoreSys):
     with patch.object(coresys.resolution, "check_oserror") as check:
         coresys.hardware.disk.get_dir_structure_sizes(path, 2)
     check.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("rotational", "stat", "size", "expected"),
+    [
+        # 64 GiB written to a 32 GiB disk: two full-disk writes
+        ("0", "1 2 3 4 5 6 134217728 8 9 10 11", "67108864", 2.0),
+        ("1", "1 2 3 4 5 6 134217728 8 9 10 11", "67108864", None),
+        ("0", "1 2 3", "67108864", None),
+        ("0", "1 2 3 4 5 6 134217728 8 9 10 11", "0", None),
+    ],
+)
+def test_try_get_full_disk_writes(
+    coresys: CoreSys,
+    tmp_path: Path,
+    rotational: str,
+    stat: str,
+    size: str,
+    expected: float | None,
+):
+    """Test full-disk writes are read from block device stats."""
+    (tmp_path / "rotational").write_text(f"{rotational}\n")
+    (tmp_path / "stat").write_text(f"{stat}\n")
+    (tmp_path / "size").write_text(f"{size}\n")
+    with (
+        patch("supervisor.hardware.disk._BLOCK_DEVICE_STAT", str(tmp_path / "stat")),
+        patch("supervisor.hardware.disk._BLOCK_DEVICE_SIZE", str(tmp_path / "size")),
+        patch(
+            "supervisor.hardware.disk._BLOCK_DEVICE_ROTATIONAL",
+            str(tmp_path / "rotational"),
+        ),
+    ):
+        assert coresys.hardware.disk._try_get_full_disk_writes("mmcblk0") == expected
+
+
+def test_try_get_full_disk_writes_missing(coresys: CoreSys, tmp_path: Path):
+    """Test missing sysfs files return None."""
+    with patch(
+        "supervisor.hardware.disk._BLOCK_DEVICE_ROTATIONAL",
+        str(tmp_path / "missing"),
+    ):
+        assert coresys.hardware.disk._try_get_full_disk_writes("mmcblk0") is None
