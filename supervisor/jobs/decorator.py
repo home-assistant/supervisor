@@ -569,7 +569,7 @@ class Job(CoreSysAttributes):
 
             if update_failures := [
                 plugin.slug
-                for plugin, error in zip(out_of_date, errors)
+                for plugin, error in zip(out_of_date, errors, strict=True)
                 if error is not None
             ]:
                 raise JobConditionException(

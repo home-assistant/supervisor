@@ -730,10 +730,9 @@ class ObserverUnknownError(ObserverError, PluginUnknownError):
 class ObserverPortConflict(ObserverError, PluginPortConflictError):
     """Raise if observer cannot start due to a port conflict."""
 
-    extra_fields = {"port": OBSERVER_PORT}
-
     def __init__(self, logger: Callable[..., None] | None = None) -> None:
         """Raise & log."""
+        self.extra_fields = {"port": OBSERVER_PORT}
         super().__init__(None, logger)
 
 
@@ -2040,9 +2039,13 @@ class DockerHubRateLimitExceeded(DockerRegistryRateLimitExceeded):
         "Your IP address has made too many requests to Docker Hub which activated a rate limit. "
         "For more details see {dockerhub_rate_limit_url}"
     )
-    extra_fields = {
-        "dockerhub_rate_limit_url": "https://www.home-assistant.io/more-info/dockerhub-rate-limit"
-    }
+
+    def __init__(self, logger: Callable[..., None] | None = None) -> None:
+        """Raise & log."""
+        self.extra_fields = {
+            "dockerhub_rate_limit_url": "https://www.home-assistant.io/more-info/dockerhub-rate-limit"
+        }
+        super().__init__(logger)
 
 
 class GithubContainerRegistryRateLimitExceeded(DockerRegistryRateLimitExceeded):
@@ -2190,10 +2193,10 @@ class StoreRepositoryLocalCannotReset(StoreError, APIError):
 
     error_key = "store_repository_local_cannot_reset"
     message_template = "Can't reset repository {local_repo} as it is not git based!"
-    extra_fields = {"local_repo": "local"}
 
     def __init__(self, logger: Callable[..., None] | None = None) -> None:
         """Initialize exception."""
+        self.extra_fields = {"local_repo": "local"}
         super().__init__(None, logger)
 
 

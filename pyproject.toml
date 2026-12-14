@@ -255,12 +255,14 @@ markers = [
 
 [tool.ruff]
 lint.select = [
+  "ASYNC2",  # flake8-async: blocking calls in async functions
   "B002",    # Python does not support the unary prefix increment
   "B007",    # Loop control variable {name} not used within loop body
   "B014",    # Exception handler with duplicate exception
   "B023",    # Function definition does not bind loop variable {name}
   "B026",    # Star-arg unpacking after a keyword argument is strongly discouraged
   "B904",    # Use raise from to specify exception cause
+  "B905",    # zip() without an explicit strict= parameter
   "C",       # complexity
   "COM818",  # Trailing comma on bare tuple prohibited
   "D",       # docstrings
@@ -270,6 +272,7 @@ lint.select = [
   "F",       # pyflakes/autoflake
   "G",       # flake8-logging-format
   "I",       # isort
+  "LOG",     # flake8-logging
   "ICN001",  # import concentions; {name} should be imported as {asname}
   "N804",    # First argument of a class method should be named cls
   "N805",    # First argument of a method should be named self
@@ -287,6 +290,7 @@ lint.select = [
   "RSE",     # flake8-raise
   "Q000",    # Double quotes found but single quotes preferred
   "RUF006",  # Store a reference to the return value of asyncio.create_task
+  "RUF012",  # Mutable class attributes should be annotated with typing.ClassVar
   "S102",    # Use of exec detected
   "S103",    # bad-file-permissions
   "S108",    # hardcoded-temp-file
@@ -394,6 +398,9 @@ split-on-trailing-comma = false
 
 # DBus Service Mocks must use typing and names understood by dbus-fast
 "tests/dbus_service_mocks/*.py" = ["F722", "F821", "N815", "UP037"]
+
+# Tests block on purpose in places, and mocks share class-level defaults
+"tests/**" = ["ASYNC2", "RUF012"]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 25

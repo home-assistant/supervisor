@@ -295,7 +295,7 @@ class HwDisk(CoreSysAttributes):
             return None
 
         if life_time_value == 11:
-            logging.warning(
+            _LOGGER.warning(
                 "eMMC reports that its estimated life-time has been exceeded!"
             )
             return 100.0
