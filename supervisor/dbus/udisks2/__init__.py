@@ -54,12 +54,14 @@ class UDisks2Manager(DBusInterfaceProxy):
     object_path: str = DBUS_OBJECT_UDISKS2_MANAGER
     properties_interface: str = DBUS_IFACE_UDISKS2_MANAGER
 
-    _block_devices: dict[str, UDisks2Block] = {}
-    _drives: dict[str, UDisks2Drive] = {}
+    _block_devices: dict[str, UDisks2Block]
+    _drives: dict[str, UDisks2Drive]
 
     def __init__(self):
         """Initialize object."""
         super().__init__()
+        self._block_devices = {}
+        self._drives = {}
         self.udisks2_object_manager = UDisks2()
 
     async def connect(self, bus: MessageBus):
