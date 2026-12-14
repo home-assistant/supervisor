@@ -403,6 +403,20 @@ class HassOSUpdateAlreadyInstalledError(HassOSUpdateError, APIError):
         super().__init__(None, logger)
 
 
+class HassOSUpdateVersionNotFoundError(HassOSUpdateError, APIError):
+    """Raise when no OS update bundle exists for the requested version."""
+
+    error_key = "hassos_update_version_not_found_error"
+    message_template = "No OS update found for version {version} on board {board}"
+
+    def __init__(
+        self, logger: Callable[..., None] | None = None, *, version: str, board: str
+    ) -> None:
+        """Initialize exception."""
+        self.extra_fields = {"version": version, "board": board}
+        super().__init__(None, logger)
+
+
 class HassOSUpdatePendingRebootError(HassOSUpdateError, APIError):
     """Raise when the requested OS version is installed and awaits a reboot."""
 

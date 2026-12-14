@@ -23,6 +23,7 @@ from ..exceptions import (
     HassOSUpdateAlreadyInstalledError,
     HassOSUpdateError,
     HassOSUpdatePendingRebootError,
+    HassOSUpdateVersionNotFoundError,
     HostError,
 )
 from ..jobs.const import JobConcurrency, JobCondition
@@ -205,12 +206,18 @@ class OSManager(JobGroup):
             version=str(version), board=update_board, os_name=update_os_name
         )
 
-    async def _download_raucb(self, url: str, raucb: Path) -> None:
+    async def _download_raucb(
+        self, url: str, raucb: Path, version: AwesomeVersion
+    ) -> None:
         """Download rauc bundle (OTA) from URL."""
         _LOGGER.info("Fetch OTA update from %s", url)
         try:
             timeout = aiohttp.ClientTimeout(total=60 * 60, connect=180)
             async with self.sys_websession.get(url, timeout=timeout) as request:
+                if request.status == 404:
+                    raise HassOSUpdateVersionNotFoundError(
+                        _LOGGER.warning, version=str(version), board=str(self.board)
+                    )
                 if request.status != 200:
                     raise HassOSUpdateError(
                         f"Error raised from OTA Webserver: {request.status}",
@@ -382,7 +389,7 @@ class OSManager(JobGroup):
         ext_ota = Path(self.sys_config.path_extern_tmp, int_ota.name)
 
         try:
-            await self._download_raucb(ota_url, int_ota)
+            await self._download_raucb(ota_url, int_ota, version)
             async with self.sys_dbus.rauc.signal_completed() as signal:
                 # Start listening for signals before triggering install
                 # This prevents a race condition with install complete signal
