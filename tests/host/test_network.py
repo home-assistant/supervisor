@@ -356,7 +356,7 @@ async def test_load_imports_active_profile_marked_for_import(
     settings = connection_settings_service.settings
     assert settings["connection"]["id"] == Variant("s", "Supervisor eth0")
     assert settings["match"]["path"] == Variant("as", ["platform-ff3f0000.ethernet"])
-    assert "user" not in settings
+    assert settings["user"] == {"data": Variant("a{ss}", {})}
     assert (
         "/org/freedesktop/NetworkManager/Settings/1",
         "/org/freedesktop/NetworkManager/Devices/1",
