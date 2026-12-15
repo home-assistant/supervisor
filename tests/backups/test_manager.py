@@ -31,6 +31,7 @@ from supervisor.exceptions import (
     BackupError,
     BackupFileExistError,
     BackupFileNotFoundError,
+    BackupFreezeNotInitiatedByAPIError,
     BackupInvalidError,
     BackupJobError,
     BackupMountDownError,
@@ -2055,7 +2056,7 @@ async def test_thaw_during_backup_fails_immediately(coresys: CoreSys):
         await backup_started.wait()
         assert coresys.core.state == CoreState.FREEZE
 
-        with pytest.raises(BackupError, match="not initiated by freeze API"):
+        with pytest.raises(BackupFreezeNotInitiatedByAPIError):
             await asyncio.wait_for(coresys.backups.thaw_all(), timeout=1)
 
         finish_backup.set()

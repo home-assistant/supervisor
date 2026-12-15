@@ -20,6 +20,7 @@ from ..exceptions import (
     BackupError,
     BackupFileExistError,
     BackupFileNotFoundError,
+    BackupFreezeNotInitiatedByAPIError,
     BackupInvalidError,
     BackupJobError,
     BackupMountDownError,
@@ -1080,9 +1081,7 @@ class BackupManager(FileConfiguration, JobGroup):
         the freeze started has finished before it gets undone.
         """
         if not self._thaw_task:
-            raise BackupError(
-                "Freeze was not initiated by freeze API, cannot thaw this way"
-            )
+            raise BackupFreezeNotInitiatedByAPIError
 
         self._thaw_event.set()
         await self._thaw_task
@@ -1103,8 +1102,6 @@ class BackupManager(FileConfiguration, JobGroup):
             and not freeze_all_running
             and not self._thaw_task
         ):
-            raise BackupError(
-                "Freeze was not initiated by freeze API, cannot thaw this way"
-            )
+            raise BackupFreezeNotInitiatedByAPIError
 
         await self._signal_thaw()
