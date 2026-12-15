@@ -1,6 +1,6 @@
 """Test OS API."""
 
-from unittest.mock import AsyncMock, Mock, PropertyMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, PropertyMock, patch
 
 from aiohttp.test_utils import TestClient
 from awesomeversion import AwesomeVersion
@@ -17,7 +17,7 @@ from supervisor.os.manager import OSManager
 from supervisor.resolution.const import ContextType, IssueType, SuggestionType
 from supervisor.resolution.data import Issue, Suggestion
 
-from tests.common import mock_dbus_services
+from tests.common import MockResponse, mock_dbus_services
 from tests.dbus_service_mocks.agent_boards import Boards as BoardsService
 from tests.dbus_service_mocks.agent_boards_green import Green as GreenService
 from tests.dbus_service_mocks.agent_boards_rpi_firmware import (
@@ -29,6 +29,8 @@ from tests.dbus_service_mocks.agent_swap import Swap as SwapService
 from tests.dbus_service_mocks.agent_system import System as SystemService
 from tests.dbus_service_mocks.base import DBusServiceMock
 from tests.dbus_service_mocks.rauc import Rauc as RaucService
+
+# pylint: disable=protected-access
 
 
 @pytest.fixture(name="boards_service")
@@ -244,7 +246,7 @@ async def test_api_os_update_no_auto_reboot_creates_issue(
     api_client, prefix = api_client_with_prefix
     await coresys.core.set_state(CoreState.RUNNING)
 
-    async def fake_download(url, raucb) -> None:
+    async def fake_download(url, raucb, version) -> None:
         raucb.touch()
 
     with (
@@ -303,7 +305,7 @@ async def test_api_os_update_failure_no_reboot_no_issue(
     api_client, prefix = api_client_with_prefix
     await coresys.core.set_state(CoreState.RUNNING)
 
-    async def fake_download(url, raucb) -> None:
+    async def fake_download(url, raucb, version) -> None:
         raucb.touch()
 
     with (
@@ -336,6 +338,33 @@ async def test_api_os_update_failure_no_reboot_no_issue(
     )
 
 
+@pytest.mark.usefixtures(
+    "tmp_supervisor_data", "path_extern", "supervisor_internet", "os_available"
+)
+async def test_api_os_update_version_not_found(
+    api_client: TestClient,
+    coresys: CoreSys,
+    websession: MagicMock,
+    capture_exception: Mock,
+) -> None:
+    """Requesting an OS version without an update bundle is a client error."""
+    await coresys.core.set_state(CoreState.RUNNING)
+    coresys.os._board = "ova"
+    coresys.updater._data["ota"] = (
+        "https://os-artifacts.home-assistant.io/{version}/{os_name}_{board}-{version}.raucb"
+    )
+    websession.get = MagicMock(return_value=MockResponse(status=404))
+
+    resp = await api_client.post("/os/update", json={"version": "1.0.0"})
+
+    assert resp.status == 400
+    result = await resp.json()
+    assert result["message"] == "No OS update found for version 1.0.0 on board ova"
+    assert result["error_key"] == "hassos_update_version_not_found_error"
+    assert result["extra_fields"] == {"version": "1.0.0", "board": "ova"}
+    capture_exception.assert_not_called()
+
+
 async def test_api_os_update_already_installed(
     api_client_with_prefix: tuple[TestClient, str],
     coresys: CoreSys,
@@ -356,7 +385,7 @@ async def test_api_os_update_already_installed(
     assert result["error_key"] == "hassos_update_already_installed_error"
     assert result["extra_fields"] == {"version": "16.2"}
 
-    async def fake_download(url, raucb) -> None:
+    async def fake_download(url, raucb, version) -> None:
         raucb.touch()
 
     with (

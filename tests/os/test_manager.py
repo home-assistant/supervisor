@@ -138,7 +138,7 @@ async def test_update_success_cleans_up_bundle(
         "hassos_unrestricted": AwesomeVersion("13.0"),
     }
 
-    async def fake_download(url: str, raucb: Path) -> None:
+    async def fake_download(url: str, raucb: Path, version: AwesomeVersion) -> None:
         raucb.touch()
 
     reboot_mock = AsyncMock()
@@ -229,7 +229,7 @@ async def test_update_pending_version_blocked(
         "hassos_unrestricted": AwesomeVersion("13.0"),
     }
 
-    async def fake_download(url: str, raucb: Path) -> None:
+    async def fake_download(url: str, raucb: Path, version: AwesomeVersion) -> None:
         raucb.touch()
 
     with patch.object(
