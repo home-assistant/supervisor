@@ -427,15 +427,14 @@ def get_import_settings(
     else:
         connection[CONF_ATTR_CONNECTION_INTERFACE_NAME] = Variant("s", interface_name)
 
-    # An empty section removes it (see `_merge_settings_attribute()`)
+    # Keep the section even when empty: NetworkManager carries the stored
+    # secrets (the Wi-Fi PSK) over to an update only if every section stays
     user_data = {
         key: value
         for key, value in (setting.user_data or {}).items()
         if key != IMPORT_MARKER_KEY
     }
-    settings[CONF_ATTR_USER] = (
-        {CONF_ATTR_USER_DATA: Variant("a{ss}", user_data)} if user_data else {}
-    )
+    settings[CONF_ATTR_USER] = {CONF_ATTR_USER_DATA: Variant("a{ss}", user_data)}
     return settings
 
 

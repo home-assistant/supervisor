@@ -226,7 +226,7 @@ async def test_import_marked_connections_only_device_of_type(
     settings = imported_wifi_settings_service.settings
     assert settings["connection"]["id"] == Variant("s", "Supervisor wlan0")
     assert settings["match"]["path"] == Variant("as", ["platform.fe300000.mmcnr"])
-    assert "user" not in settings
+    assert settings["user"] == {"data": Variant("a{ss}", {})}
 
     wlan = await network_manager.find_connection_settings(
         network_manager.get(TEST_INTERFACE_WLAN_NAME)
@@ -252,7 +252,7 @@ async def test_import_marked_connections_active_profile(
 
     assert eth.settings.connection.id == "Supervisor eth0"
     assert eth.settings.match.path == ["platform-ff3f0000.ethernet"]
-    assert eth.settings.user_data is None
+    assert eth.settings.user_data == {}
 
 
 async def test_import_marked_connections_keeps_other_user_data(
@@ -267,6 +267,25 @@ async def test_import_marked_connections_keeps_other_user_data(
     assert imported_wifi_settings_service.settings["user"] == {
         "data": Variant("a{ss}", {"other": "kept"})
     }
+
+
+async def test_import_marked_connections_keeps_every_section(
+    network_manager: NetworkManager,
+    imported_wifi_settings_service: ConnectionSettingsService,
+):
+    """Test importing a profile keeps all of its sections.
+
+    NetworkManager carries the stored secrets, like the Wi-Fi PSK, over to an
+    update without secrets only if the update keeps every section.
+    """
+    sections = set(imported_wifi_settings_service.settings)
+    imported_wifi_settings_service.Update.calls.clear()
+
+    await network_manager.import_marked_connections()
+
+    # The calls of all profiles are tracked together
+    ((update,),) = imported_wifi_settings_service.Update.calls
+    assert sections <= set(update)
 
 
 async def test_import_marked_connections_device_unclear(
@@ -334,7 +353,7 @@ async def test_import_marked_connections_replaces_generated_profile(
     settings = imported_wifi_settings_service.settings
     assert settings["connection"]["id"] == Variant("s", "Supervisor eth0")
     assert settings["match"]["path"] == Variant("as", ["platform-ff3f0000.ethernet"])
-    assert "user" not in settings
+    assert settings["user"] == {"data": Variant("a{ss}", {})}
     assert network_manager_service.ActivateConnection.calls == [
         (imported_wifi_settings_service.object_path, eth.object_path, "/")
     ]
@@ -384,7 +403,7 @@ async def test_import_marked_connections_device_without_path(
     assert settings["connection"]["id"] == Variant("s", "Supervisor wlan0")
     assert settings["connection"]["interface-name"] == Variant("s", "wlan0")
     assert "match" not in settings
-    assert "user" not in settings
+    assert settings["user"] == {"data": Variant("a{ss}", {})}
 
 
 @pytest.mark.parametrize(
