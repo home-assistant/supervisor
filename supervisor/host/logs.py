@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Mapping
+from collections import Counter
+from collections.abc import AsyncGenerator, Iterable, Mapping
 from contextlib import asynccontextmanager
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import time
 from typing import Self
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
@@ -16,6 +18,7 @@ from aiohttp.client_exceptions import UnixClientConnectorError
 from aiohttp.client_reqrep import ClientResponse
 from aiohttp.connector import UnixConnector
 from aiohttp.hdrs import ACCEPT, RANGE
+from pyjournalexport import JournalExportParser
 
 from ..coresys import CoreSys, CoreSysAttributes
 from ..exceptions import (
@@ -25,7 +28,11 @@ from ..exceptions import (
     HostNotSupportedError,
 )
 from ..utils.json import read_json_file
-from ..utils.systemd_journal import journal_boots_reader
+from ..utils.systemd_journal import (
+    JOURNAL_READ_SIZE,
+    journal_boots_reader,
+    log_line_source,
+)
 from .const import PARAM_BOOT_ID, PARAM_SYSLOG_IDENTIFIER, LogFormat
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
@@ -200,6 +207,36 @@ class LogsControl(CoreSysAttributes):
                 "Could not get a list of syslog identifiers from systemd-journal-gatewayd",
                 _LOGGER.error,
             ) from err
+
+    async def count_log_lines(self, seconds: int) -> Counter[tuple[str, str | None]]:
+        """Count the log lines of the last seconds per syslog identifier and source.
+
+        The source is the integration or library of a Python log line, else None.
+        """
+        counts: Counter[tuple[str, str | None]] = Counter()
+        parser = JournalExportParser([PARAM_SYSLOG_IDENTIFIER, "MESSAGE"])
+
+        def count(entries: Iterable[dict[str, str]]) -> None:
+            counts.update(
+                (entry[PARAM_SYSLOG_IDENTIFIER], log_line_source(entry["MESSAGE"]))
+                for entry in entries
+            )
+
+        now = int(time.time())
+        try:
+            async with self.journald_logs(
+                range_header=f"realtime={now - seconds}:{now}",
+                accept=LogFormat.JOURNAL,
+                timeout=ClientTimeout(total=60),
+            ) as resp:
+                while chunk := await resp.content.read(JOURNAL_READ_SIZE):
+                    count(parser.feed(chunk))
+                count(parser.close())
+        except (ClientError, TimeoutError) as err:
+            raise HostLogError(
+                "Could not read logs from systemd-journal-gatewayd", _LOGGER.error
+            ) from err
+        return counts
 
     @asynccontextmanager
     async def journald_logs(
