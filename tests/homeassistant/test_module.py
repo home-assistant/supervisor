@@ -17,7 +17,13 @@ from supervisor.backups.const import (
     SECURETAR_V3_CREATE_VERSION,
     BackupType,
 )
-from supervisor.const import ATTR_PORT, BusEvent, CoreState
+from supervisor.const import (
+    ATTR_HOMEASSISTANT,
+    ATTR_IMAGE,
+    ATTR_PORT,
+    BusEvent,
+    CoreState,
+)
 from supervisor.coresys import CoreSys
 from supervisor.docker.const import ContainerState
 from supervisor.docker.interface import DockerInterface
@@ -267,3 +273,42 @@ async def test_restore_wrong_password(
 
     assert isinstance(exc_info.value.__cause__, SecureTarError)
     assert existing.read_text() == "keep"
+
+
+@pytest.mark.parametrize(
+    ("env", "updater_images", "expected"),
+    [
+        pytest.param(
+            {},
+            {ATTR_HOMEASSISTANT: "ghcr.io/example/{machine}-homeassistant"},
+            "ghcr.io/home-assistant/qemux86-64-homeassistant",
+            id="default",
+        ),
+        pytest.param(
+            {"SUPERVISOR_VERSION_URL": "https://example.org/{channel}.json"},
+            {ATTR_HOMEASSISTANT: "ghcr.io/example/{machine}-homeassistant"},
+            "ghcr.io/example/qemux86-64-homeassistant",
+            id="version_url",
+        ),
+        pytest.param(
+            {"SUPERVISOR_VERSION_URL": "https://example.org/{channel}.json"},
+            {},
+            "ghcr.io/home-assistant/qemux86-64-homeassistant",
+            id="version_url_no_image",
+        ),
+    ],
+)
+async def test_default_image(
+    coresys: CoreSys,
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    updater_images: dict[str, str],
+    expected: str,
+) -> None:
+    """Test the default Core image follows a custom version file."""
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    coresys.init_update_sources()
+    coresys.updater._data[ATTR_IMAGE] = updater_images  # pylint: disable=protected-access
+
+    assert coresys.homeassistant.default_image == expected

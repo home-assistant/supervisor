@@ -34,10 +34,34 @@ from .coresys import CoreSys, CoreSysAttributes
 from .exceptions import UpdaterError, UpdaterJobError
 from .jobs.const import JobConcurrency, JobThrottle
 from .jobs.decorator import Job, JobCondition
+from .utils import has_only_field
 from .utils.common import FileConfiguration
 from .validate import SCHEMA_UPDATER_CONFIG
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
+
+# Placeholder the image_* properties fill in for each image in the version file
+IMAGE_TEMPLATE_FIELDS = {
+    "core": "machine",
+    "supervisor": "arch",
+    "audio": "arch",
+    "cli": "arch",
+    "dns": "arch",
+    "observer": "arch",
+    "multicast": "arch",
+}
+
+
+def _check_image_templates(images: dict[str, Any]) -> None:
+    """Raise UpdaterError if an image uses a placeholder the Supervisor can't fill in."""
+    for name, field in IMAGE_TEMPLATE_FIELDS.items():
+        image = images[name]
+        if not isinstance(image, str) or not has_only_field(image, field):
+            raise UpdaterError(
+                f"Invalid {name} image '{image}' in version data, "
+                f"only {{{field}}} can be used",
+                _LOGGER.warning,
+            )
 
 
 class Updater(FileConfiguration, CoreSysAttributes):
@@ -268,7 +292,7 @@ class Updater(FileConfiguration, CoreSysAttributes):
 
         Is a coroutine.
         """
-        url = URL_HASSIO_VERSION.format(channel=self.channel)
+        url = (self.sys_version_url or URL_HASSIO_VERSION).format(channel=self.channel)
         machine = self.sys_machine or "default"
 
         # Get data
@@ -356,6 +380,10 @@ class Updater(FileConfiguration, CoreSysAttributes):
             raise UpdaterError(
                 f"Can't process version data: {err}", _LOGGER.warning
             ) from err
+
+        # Store upstream data as is so a newer Supervisor can use new placeholders
+        if self.sys_version_url:
+            _check_image_templates(data["images"])
 
         self._data.update(versions)
         self._data[ATTR_IMAGE].update(images)

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 from awesomeversion import AwesomeVersion
 import pytest
 
-from supervisor.const import ATTR_HASSOS_UNRESTRICTED, CoreState
+from supervisor.const import ATTR_HASSOS_UNRESTRICTED, CoreState, UpdateChannel
 from supervisor.coresys import CoreSys
 from supervisor.dbus.const import ConnectivityState
 from supervisor.exceptions import UpdaterError, UpdaterJobError
@@ -68,6 +68,63 @@ async def test_fetch_versions(
 
 
 @pytest.mark.usefixtures("no_job_throttle", "supervisor_internet")
+@pytest.mark.parametrize(
+    ("env", "url"),
+    [
+        pytest.param({}, URL_TEST, id="default"),
+        pytest.param(
+            {"SUPERVISOR_VERSION_URL": "https://example.org/{channel}.json"},
+            "https://example.org/stable.json",
+            id="version_url",
+        ),
+        pytest.param(
+            {
+                "SUPERVISOR_VERSION_URL": "https://example.org/{channel}.json",
+                "SUPERVISOR_OS_UPDATE_REPO": "example/haos",
+            },
+            URL_TEST,
+            id="both_set",
+        ),
+    ],
+)
+async def test_fetch_versions_url(
+    coresys: CoreSys,
+    mock_update_data: MockResponse,
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    url: str,
+) -> None:
+    """Test the version file is fetched from the override URL if set."""
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    coresys.init_update_sources()
+
+    task = await coresys.updater.fetch_data()
+    assert task
+    await task
+
+    assert coresys.websession.get.call_args_list[0].args[0] == url
+    assert coresys.updater.version_supervisor == AwesomeVersion("2024.10.0")
+
+
+@pytest.mark.usefixtures("no_job_throttle", "supervisor_internet")
+async def test_fetch_versions_url_channel_mismatch(
+    coresys: CoreSys,
+    mock_update_data: MockResponse,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test a version file from the override URL must match the channel."""
+    monkeypatch.setenv("SUPERVISOR_VERSION_URL", "https://example.org/version.json")
+    coresys.init_update_sources()
+    coresys.updater.channel = UpdateChannel.BETA
+
+    task = await coresys.updater.fetch_data()
+    assert task
+    with pytest.raises(UpdaterError, match="Invalid data"):
+        await task
+
+
+@pytest.mark.usefixtures("no_job_throttle", "supervisor_internet")
 async def test_fetch_versions_missing_key_keeps_data(
     coresys: CoreSys, mock_update_data: MockResponse
 ) -> None:
@@ -88,6 +145,65 @@ async def test_fetch_versions_missing_key_keeps_data(
         await task
 
     assert coresys.updater._data == data_before  # pylint: disable=protected-access
+
+
+@pytest.mark.usefixtures("no_job_throttle", "supervisor_internet")
+@pytest.mark.parametrize(
+    ("image", "value"),
+    [
+        pytest.param("core", "ghcr.io/example/{arch}-homeassistant", id="core_arch"),
+        pytest.param(
+            "supervisor",
+            "ghcr.io/example/{machine}-supervisor",
+            id="supervisor_machine",
+        ),
+        pytest.param("cli", "ghcr.io/example/{arch[0]}-cli", id="cli_index"),
+        pytest.param("dns", None, id="dns_not_a_string"),
+    ],
+)
+async def test_fetch_versions_invalid_image_keeps_data(
+    coresys: CoreSys,
+    mock_update_data: MockResponse,
+    monkeypatch: pytest.MonkeyPatch,
+    image: str,
+    value: str | None,
+) -> None:
+    """Test a custom version file with an invalid image template is rejected."""
+    monkeypatch.setenv("SUPERVISOR_VERSION_URL", "https://example.org/{channel}.json")
+    coresys.init_update_sources()
+    task = await coresys.updater.fetch_data()
+    assert task
+    await task
+    data_before = deepcopy(coresys.updater._data)  # pylint: disable=protected-access
+
+    version_data = json.loads(await mock_update_data.text())
+    version_data["supervisor"] = "2099.1.0"
+    version_data["images"][image] = value
+    mock_update_data.update_text(json.dumps(version_data))
+
+    task = await coresys.updater.fetch_data()
+    assert task
+    with pytest.raises(UpdaterError, match=f"Invalid {image} image"):
+        await task
+
+    assert coresys.updater._data == data_before  # pylint: disable=protected-access
+
+
+@pytest.mark.usefixtures("no_job_throttle", "supervisor_internet")
+async def test_fetch_versions_upstream_accepts_new_placeholder(
+    coresys: CoreSys, mock_update_data: MockResponse
+) -> None:
+    """Test the upstream version file is stored with a placeholder this version lacks."""
+    version_data = json.loads(await mock_update_data.text())
+    version_data["supervisor"] = "2099.1.0"
+    version_data["images"]["core"] = "ghcr.io/home-assistant/{arch}-homeassistant"
+    mock_update_data.update_text(json.dumps(version_data))
+
+    task = await coresys.updater.fetch_data()
+    assert task
+    await task
+
+    assert coresys.updater.version_supervisor == AwesomeVersion("2099.1.0")
 
 
 @pytest.mark.usefixtures("no_job_throttle")

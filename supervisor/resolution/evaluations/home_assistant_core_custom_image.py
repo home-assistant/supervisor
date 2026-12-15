@@ -31,4 +31,7 @@ class EvaluateHomeAssistantCoreCustomImage(EvaluateBase):
 
     async def evaluate(self) -> bool:
         """Run evaluation."""
-        return self.sys_homeassistant.image != self.sys_homeassistant.default_image
+        return (
+            self.sys_homeassistant.default_image_known
+            and self.sys_homeassistant.image != self.sys_homeassistant.default_image
+        )

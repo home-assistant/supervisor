@@ -8,6 +8,7 @@ from supervisor.docker.utils import (
     get_registry_from_image,
     is_corrupt_container_error,
     is_registry_domain,
+    normalize_image_name,
     split_docker_domain,
     split_image_tag,
 )
@@ -127,6 +128,25 @@ def test_is_registry_domain(domain: str, valid: bool):
 def test_split_image_tag(image_ref: str, expected: tuple[str, str | None]):
     """Test splitting an image reference into image name and tag."""
     assert split_image_tag(image_ref) == expected
+
+
+@pytest.mark.parametrize(
+    ("image_ref", "expected"),
+    [
+        ("nginx", "docker.io/library/nginx"),
+        ("library/nginx:1.0", "docker.io/library/nginx"),
+        ("docker.io/nginx", "docker.io/library/nginx"),
+        ("example/core", "docker.io/example/core"),
+        ("docker.io/example/core:2024.4.0", "docker.io/example/core"),
+        ("index.docker.io/example/core", "docker.io/example/core"),
+        ("ghcr.io/example/core:v1", "ghcr.io/example/core"),
+        ("localhost/core", "localhost/core"),
+        ("myregistry:5000/core", "myregistry:5000/core"),
+    ],
+)
+def test_normalize_image_name(image_ref: str, expected: str) -> None:
+    """Test normalizing an image reference to its fully qualified repository."""
+    assert normalize_image_name(image_ref) == expected
 
 
 @pytest.mark.parametrize(

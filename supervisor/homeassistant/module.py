@@ -209,7 +209,14 @@ class HomeAssistant(FileConfiguration, CoreSysAttributes):
     @property
     def default_image(self) -> str:
         """Return the default image for this system."""
+        if self.sys_version_url and (image := self.sys_updater.image_homeassistant):
+            return image
         return f"ghcr.io/home-assistant/{self.sys_machine}-homeassistant"
+
+    @property
+    def default_image_known(self) -> bool:
+        """Return False while the default image of a custom version file is not fetched."""
+        return not self.sys_version_url or bool(self.sys_updater.image_homeassistant)
 
     @property
     def image(self) -> str:

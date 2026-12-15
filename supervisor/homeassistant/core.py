@@ -25,6 +25,7 @@ from ..docker.const import ContainerState
 from ..docker.homeassistant import HASS_DOCKER_NAME, DockerHomeAssistant
 from ..docker.monitor import DockerContainerStateEvent
 from ..docker.stats import DockerStats
+from ..docker.utils import normalize_image_name
 from ..exceptions import (
     DBusObjectError,
     DBusSystemdNoSuchUnit,
@@ -150,11 +151,11 @@ class HomeAssistantCore(JobGroup):
             await self.instance.attach(version=version, skip_state_event_if_down=True)
 
             # Ensure we are using correct image for this system (unless user has overridden it)
-            if not self.sys_homeassistant.override_image:
-                await self.instance.check_image(
-                    version, self.sys_homeassistant.default_image
-                )
-                self.sys_homeassistant.set_image(self.sys_homeassistant.default_image)
+            if (
+                not self.sys_homeassistant.override_image
+                and self.sys_homeassistant.default_image_known
+            ):
+                await self._check_image(version)
         except DockerError:
             _LOGGER.info(
                 "No Home Assistant Docker image %s found.", self.sys_homeassistant.image
@@ -224,6 +225,47 @@ class HomeAssistantCore(JobGroup):
         self.sys_homeassistant.version = LANDINGPAGE
         self.sys_homeassistant.set_image(install_image)
         await self.sys_homeassistant.save_data()
+
+    async def _check_image(self, version: AwesomeVersion) -> None:
+        """Ensure Core uses the default image for this system."""
+        default_image = self.sys_homeassistant.default_image
+        old_image, old_version = self.instance.image, self.instance.version
+        if not self.sys_version_url:
+            await self.instance.check_image(version, default_image)
+            self.sys_homeassistant.set_image(default_image)
+            return
+
+        # Docker resolves "example/core" and "docker.io/example/core" to one image
+        if normalize_image_name(old_image) == normalize_image_name(default_image):
+            await self.instance.check_image(version, old_image)
+            self.sys_homeassistant.set_image(default_image)
+            return
+
+        # Keep the current image until the image from a custom version file is pulled
+        try:
+            await self.instance.install(version, image=default_image)
+        except DockerError, JobException:
+            _LOGGER.warning(
+                "Can't pull Home Assistant image %s, keeping %s",
+                default_image,
+                old_image,
+            )
+            return
+
+        try:
+            await self.instance.stop()
+        except DockerError, JobException:
+            _LOGGER.warning(
+                "Can't stop Home Assistant to switch to image %s, keeping %s",
+                default_image,
+                old_image,
+            )
+            return
+
+        self.sys_homeassistant.set_image(default_image)
+        if old_image and old_version:
+            with suppress(DockerError):
+                await self.sys_docker.remove_image(old_image, old_version)
 
     async def _reinstall(self, version: AwesomeVersion) -> bool:
         """Reinstall the lost image of an installed Home Assistant version.
