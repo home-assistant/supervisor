@@ -45,6 +45,12 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 _CONNECTIVITY_MIN_INTERVAL_CONNECTED_SEC: float = 600.0
 _CONNECTIVITY_MIN_INTERVAL_DISCONNECTED_SEC: float = 5.0
 
+# How long a Supervisor stop waits for running jobs to finish. Nobody waits
+# for an update, so it covers long jobs like a large backup. A restart is
+# requested by someone, often to get out of a stuck state.
+_UPDATE_WAIT_FOR_JOBS_TIMEOUT_SEC: float = 3600.0
+_RESTART_WAIT_FOR_JOBS_TIMEOUT_SEC: float = 600.0
+
 
 class Supervisor(CoreSysAttributes):
     """Supervisor object."""
@@ -253,7 +259,7 @@ class Supervisor(CoreSysAttributes):
         self.sys_config.image = image
         await self.sys_config.save_data()
 
-        self.sys_create_task(self.sys_core.stop())
+        await self.sys_core.graceful_stop(_UPDATE_WAIT_FOR_JOBS_TIMEOUT_SEC)
 
     @Job(
         name="supervisor_auto_update",
@@ -296,13 +302,11 @@ class Supervisor(CoreSysAttributes):
     async def restart(self) -> None:
         """Restart Supervisor soft."""
         self.sys_core.exit_code = 100
-        stopping = asyncio.Event()
-        self.sys_create_task(self.sys_core.stop(stopping_complete=stopping))
 
-        # Return only once STOPPING is entered and new API requests are
+        # Returns only once STOPPING is entered and new API requests are
         # rejected, so a request sent after the restart response can no
         # longer be accepted and then killed by the API teardown
-        await stopping.wait()
+        await self.sys_core.graceful_stop(_RESTART_WAIT_FOR_JOBS_TIMEOUT_SEC)
 
     @property
     def in_progress(self) -> bool:

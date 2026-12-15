@@ -1,5 +1,6 @@
 """Test host control."""
 
+import asyncio
 from unittest.mock import patch
 
 from dbus_fast import DBusError, ErrorType
@@ -122,3 +123,59 @@ async def test_shutdown_graceful_shutdown_gating(
 
     assert core_shutdown.called is in_process_shutdown
     assert len(logind_service.PowerOff.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("power_method", "logind_method"),
+    [
+        pytest.param("reboot", "Reboot", id="reboot"),
+        pytest.param("shutdown", "PowerOff", id="shutdown"),
+    ],
+)
+@pytest.mark.parametrize("os_available", ["18.0"], indirect=True)
+@pytest.mark.usefixtures("os_available")
+async def test_power_waits_for_running_job(
+    coresys: CoreSys,
+    all_dbus_services: dict[str, DBusServiceMock | dict[str, DBusServiceMock]],
+    power_method: str,
+    logind_method: str,
+):
+    """Test reboot and power off only go to the host once a running job is done."""
+    logind_service: LogindService = all_dbus_services["logind"]
+    logind_calls = getattr(logind_service, logind_method).calls
+    logind_calls.clear()
+    job = coresys.jobs.new_job("test_power_running_job", parent_id=None)
+    release = asyncio.Event()
+
+    async def run_job() -> None:
+        with job.start():
+            await release.wait()
+
+    job_task = coresys.create_task(run_job())
+    await asyncio.sleep(0)
+
+    power_task = coresys.create_task(getattr(coresys.host.control, power_method)())
+    await asyncio.sleep(0.05)
+    assert not power_task.done()
+    assert not logind_calls
+
+    release.set()
+    await job_task
+    await power_task
+    assert len(logind_calls) == 1
+
+
+@pytest.mark.parametrize("os_available", ["18.0"], indirect=True)
+@pytest.mark.usefixtures("os_available")
+async def test_reboot_from_job_does_not_wait_for_it(
+    coresys: CoreSys,
+    all_dbus_services: dict[str, DBusServiceMock | dict[str, DBusServiceMock]],
+):
+    """Test a job which reboots the host does not wait for itself."""
+    logind_service: LogindService = all_dbus_services["logind"]
+    logind_service.Reboot.calls.clear()
+
+    with coresys.jobs.new_job("test_reboot_from_job", parent_id=None).start():
+        await asyncio.wait_for(coresys.host.control.reboot(), 1)
+
+    assert len(logind_service.Reboot.calls) == 1

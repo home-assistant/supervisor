@@ -11,6 +11,7 @@ from .const import (
     ATTR_STARTUP,
     RUN_SUPERVISOR_STATE,
     STARTING_STATES,
+    STOPPING_STATES,
     AppStartup,
     BusEvent,
     CoreState,
@@ -353,28 +354,50 @@ class Core(CoreSysAttributes):
             )
             _LOGGER.info("Supervisor is up and running")
 
-    async def stop(self, *, stopping_complete: asyncio.Event | None = None) -> None:
-        """Stop a running orchestration.
+    async def stop(self) -> None:
+        """Stop a running orchestration without waiting for running jobs.
 
-        stopping_complete is set once the Supervisor is in STOPPING state,
-        in which the system validation middleware rejects new API requests.
-        API handlers that trigger a Supervisor stop (see Supervisor.restart)
-        wait for it before responding, so a request sent after the response
-        gets a clear error instead of being accepted and then killed
-        mid-request when the API server is torn down.
+        Used when there is no time to wait, e.g. on a termination signal.
+        A stop Supervisor decides on itself goes through graceful_stop().
         """
         # store new last boot / prevent time adjustments
         if self.state in (CoreState.RUNNING, CoreState.SHUTDOWN):
             await self._update_last_boot()
-        if self.state in (CoreState.STOPPING, CoreState.CLOSE):
-            if stopping_complete:
-                stopping_complete.set()
+        if self.state in STOPPING_STATES:
             return
 
-        # don't process scheduler anymore
+        # don't process scheduler anymore, new jobs are refused
         await self.set_state(CoreState.STOPPING)
-        if stopping_complete:
-            stopping_complete.set()
+        await self._teardown()
+
+    async def graceful_stop(self, timeout: float) -> None:
+        """Stop a running orchestration once running jobs are done.
+
+        Waits up to timeout seconds for running jobs, then enters the
+        STOPPING state, in which new jobs are refused, without giving a job
+        the chance to start in between.
+
+        Returns once STOPPING is entered, the teardown continues in the
+        background. The system validation middleware rejects new API
+        requests from then on, so an API handler which triggers the stop
+        (see Supervisor.restart) can respond without a following request
+        being accepted and then killed mid-request by the API teardown.
+        """
+        update_last_boot = self.state in (CoreState.RUNNING, CoreState.SHUTDOWN)
+
+        await self.sys_jobs.wait_for_jobs_before_stop(timeout)
+        if self.state in STOPPING_STATES:
+            return
+
+        # Assigns the state before its first await
+        await self.set_state(CoreState.STOPPING)
+        self.sys_create_task(self._teardown(update_last_boot=update_last_boot))
+
+    async def _teardown(self, *, update_last_boot: bool = False) -> None:
+        """Tear down Supervisor in the STOPPING state and stop the event loop."""
+        # store new last boot / prevent time adjustments
+        if update_last_boot:
+            await self._update_last_boot()
 
         # Stage 1
         try:

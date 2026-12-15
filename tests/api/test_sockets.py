@@ -369,6 +369,8 @@ async def test_request_not_in_register_job(
     sockets, _ = registry
     path = tmp_run_dir / "test.sock"
 
-    await sockets.register(coresys.homeassistant, path)
+    with coresys.jobs.new_job("test_register_in_job").start():
+        assert coresys.jobs.is_job
+        await sockets.register(coresys.homeassistant, path)
 
     assert await _get(path, "/is_job") == "False"
