@@ -37,6 +37,7 @@ class JobCondition(StrEnum):
     OS_SUPPORTED = "os_supported"
     PLUGINS_UPDATED = "plugins_updated"
     RUNNING = "running"
+    SUPERVISOR_NOT_UPDATING = "supervisor_not_updating"
     SUPERVISOR_UPDATED = "supervisor_updated"
     ARCHITECTURE_SUPPORTED = "architecture_supported"
 

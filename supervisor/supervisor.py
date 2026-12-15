@@ -45,6 +45,8 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 _CONNECTIVITY_MIN_INTERVAL_CONNECTED_SEC: float = 600.0
 _CONNECTIVITY_MIN_INTERVAL_DISCONNECTED_SEC: float = 5.0
 
+JOB_SUPERVISOR_UPDATE = "supervisor_update"
+
 
 class Supervisor(CoreSysAttributes):
     """Supervisor object."""
@@ -109,6 +111,14 @@ class Supervisor(CoreSysAttributes):
             return self.version < self.latest_version
         except AwesomeVersionException, TypeError:
             return False
+
+    @property
+    def updating(self) -> bool:
+        """Return True while an update of Supervisor is running."""
+        return any(
+            job.name == JOB_SUPERVISOR_UPDATE and job.done is False
+            for job in self.sys_jobs.jobs
+        )
 
     @property
     def version(self) -> AwesomeVersion:
@@ -191,7 +201,7 @@ class Supervisor(CoreSysAttributes):
                 await self.sys_run_in_executor(temp_dir.cleanup)
 
     @Job(
-        name="supervisor_update",
+        name=JOB_SUPERVISOR_UPDATE,
         concurrency=JobConcurrency.REJECT,
         # We assume for now the docker image pull is 100% of this task. But from
         # a user perspective that isn't true.  Other steps that take time which

@@ -2162,3 +2162,28 @@ async def test_v2_partial_restore_rejects_addons_local_folder(
     result = await resp.json()
     assert result["result"] == "error"
     assert "addons/local" in result["message"]
+
+
+@pytest.mark.parametrize(
+    "backup_type",
+    [pytest.param("full", id="full"), pytest.param("partial", id="partial")],
+)
+@pytest.mark.usefixtures("tmp_supervisor_data")
+async def test_api_background_backup_refused_while_supervisor_updating(
+    api_client: TestClient, coresys: CoreSys, backup_type: str
+):
+    """Test a background backup is refused with an error during a Supervisor update."""
+    await coresys.core.set_state(CoreState.RUNNING)
+    coresys.hardware.disk.get_disk_free_space = lambda _: 5000
+
+    with patch.object(
+        type(coresys.supervisor), "updating", new=PropertyMock(return_value=True)
+    ):
+        resp = await api_client.post(
+            f"/backups/new/{backup_type}", json={"background": True}
+        )
+
+    assert resp.status == 400
+    body = await resp.json()
+    assert "supervisor update is in progress" in body["message"]
+    assert not list(coresys.config.path_backup.iterdir())

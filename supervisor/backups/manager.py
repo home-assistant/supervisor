@@ -601,7 +601,7 @@ class BackupManager(FileConfiguration, JobGroup):
 
     @Job(
         name=JOB_FULL_BACKUP,
-        conditions=[JobCondition.RUNNING],
+        conditions=[JobCondition.RUNNING, JobCondition.SUPERVISOR_NOT_UPDATING],
         on_condition=BackupJobError,
         cleanup=False,
         concurrency=JobConcurrency.GROUP_REJECT,
@@ -653,7 +653,7 @@ class BackupManager(FileConfiguration, JobGroup):
 
     @Job(
         name=JOB_PARTIAL_BACKUP,
-        conditions=[JobCondition.RUNNING],
+        conditions=[JobCondition.RUNNING, JobCondition.SUPERVISOR_NOT_UPDATING],
         on_condition=BackupJobError,
         cleanup=False,
         concurrency=JobConcurrency.GROUP_REJECT,

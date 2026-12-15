@@ -2827,3 +2827,28 @@ async def test_backup_app_skips_uninstalled(
         "Skipping backup of app local_example because it has been uninstalled"
         in caplog.text
     )
+
+
+@pytest.mark.parametrize(
+    "backup_method",
+    [
+        pytest.param("do_backup_full", id="full"),
+        pytest.param("do_backup_partial", id="partial"),
+    ],
+)
+async def test_backup_refused_while_supervisor_updating(
+    coresys: CoreSys, backup_method: str
+):
+    """Test a backup is refused while a Supervisor update is running."""
+    await coresys.core.set_state(CoreState.RUNNING)
+    coresys.hardware.disk.get_disk_free_space = lambda _: 5000
+
+    with (
+        patch.object(
+            type(coresys.supervisor), "updating", new=PropertyMock(return_value=True)
+        ),
+        pytest.raises(BackupJobError, match="supervisor update is in progress"),
+    ):
+        await getattr(coresys.backups, backup_method)()
+
+    assert coresys.core.state == CoreState.RUNNING
