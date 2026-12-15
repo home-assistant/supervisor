@@ -13,7 +13,7 @@ from blockbuster import BlockingError
 import pytest
 
 from supervisor.config import NEW_INSTALLATION_FEATURE_FLAGS
-from supervisor.const import CoreState, FeatureFlag
+from supervisor.const import CoreState, FeatureFlag, UpdateChannel
 from supervisor.core import Core
 from supervisor.coresys import CoreSys
 from supervisor.docker.manager import DockerAPI
@@ -110,6 +110,70 @@ async def test_api_supervisor_info_update_sources(
     data = (await resp.json())["data"]
     assert data["version_url"] == version_url
     assert data["os_update_repo"] == os_update_repo
+
+
+@pytest.mark.parametrize(
+    ("env", "channel", "fetched"),
+    [
+        pytest.param({}, "beta", False, id="version_file"),
+        pytest.param(
+            {"SUPERVISOR_OS_UPDATE_REPO": "example/haos"},
+            "beta",
+            True,
+            id="os_update_repo",
+        ),
+        pytest.param(
+            {"SUPERVISOR_OS_UPDATE_REPO": "example/haos"},
+            "stable",
+            False,
+            id="os_update_repo_same_channel",
+        ),
+    ],
+)
+async def test_api_supervisor_options_channel_fetches_update_data(
+    api_client: TestClient,
+    coresys: CoreSys,
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    channel: str,
+    fetched: bool,
+) -> None:
+    """Test a channel change fetches update data with an OS update repo."""
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    coresys.init_update_sources()
+
+    with patch.object(Updater, "fetch_data_for_channel") as fetch_data_for_channel:
+        resp = await api_client.post("/supervisor/options", json={"channel": channel})
+        assert resp.status == 200
+        await coresys.block_till_done()
+
+    assert coresys.updater.channel == channel
+    assert fetch_data_for_channel.called is fetched
+
+
+async def test_api_supervisor_options_channel_change_skips_auto_update(
+    api_client: TestClient, coresys: CoreSys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test a channel change doesn't install an update cached for the old channel."""
+    monkeypatch.setenv("SUPERVISOR_OS_UPDATE_REPO", "example/haos")
+    coresys.init_update_sources()
+    coresys.updater.channel = UpdateChannel.BETA
+    await coresys.core.set_state(CoreState.RUNNING)
+
+    with (
+        patch.object(Updater, "fetch_data", return_value=None),
+        patch("supervisor.updater.asyncio.sleep"),
+        patch.object(Supervisor, "need_update", new=PropertyMock(return_value=True)),
+        patch.object(Supervisor, "auto_update_supervisor") as auto_update,
+    ):
+        resp = await api_client.post(
+            "/supervisor/options", json={"channel": "stable", "auto_update": True}
+        )
+        assert resp.status == 200
+        await coresys.block_till_done()
+
+    auto_update.assert_not_called()
 
 
 async def test_api_supervisor_options_add_repository(

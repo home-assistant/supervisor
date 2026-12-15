@@ -17,6 +17,7 @@ from aiohttp import web
 from aiohttp.typedefs import Handler, Middleware
 from dbus_fast import Variant
 from dbus_fast.aio.message_bus import MessageBus
+from multidict import CIMultiDict
 
 from supervisor.apps.app import App
 from supervisor.const import AppState, BusEvent
@@ -304,10 +305,11 @@ def is_in_list(a: list, b: list):
 class MockResponse:
     """Mock response for aiohttp requests."""
 
-    def __init__(self, *, status=200, text=""):
+    def __init__(self, *, status=200, text="", headers: dict[str, str] | None = None):
         """Initialize mock response."""
         self.status = status
         self._text = text
+        self.headers = CIMultiDict(headers or {})
 
     def update_text(self, text: str):
         """Update the text of the response."""

@@ -192,8 +192,11 @@ class APISupervisor(CoreSysAttributes):
             await self.sys_config.set_timezone(timezone)
             await self.sys_host.control.set_timezone(timezone)
 
-        if ATTR_CHANNEL in body:
+        if ATTR_CHANNEL in body and body[ATTR_CHANNEL] != self.sys_updater.channel:
             self.sys_updater.channel = body[ATTR_CHANNEL]
+            # Fetch the OS version for the new channel because the change dropped it
+            if self.sys_os_update_repo:
+                self.sys_create_task(self.sys_updater.fetch_data_for_channel())
 
         if ATTR_COUNTRY in body:
             self.sys_config.country = body[ATTR_COUNTRY]

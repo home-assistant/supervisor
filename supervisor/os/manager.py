@@ -31,6 +31,7 @@ from ..jobs.decorator import Job
 from ..jobs.job_group import JobGroup
 from ..resolution.const import ContextType, IssueType, SuggestionType
 from .data_disk import DataDisk
+from .releases import GitHubReleases
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -104,6 +105,7 @@ class OSManager(JobGroup):
         """Initialize HassOS handler."""
         super().__init__(coresys, "os_manager")
         self._datadisk: DataDisk = DataDisk(coresys)
+        self._releases: GitHubReleases = GitHubReleases(coresys)
         self._available: bool = False
         self._version: AwesomeVersion | None = None
         self._version_pending: AwesomeVersion | None = None
@@ -161,6 +163,11 @@ class OSManager(JobGroup):
     def os_name(self) -> str | None:
         """Return OS name."""
         return self._os_name
+
+    @property
+    def releases(self) -> GitHubReleases:
+        """Return OS releases from SUPERVISOR_OS_UPDATE_REPO."""
+        return self._releases
 
     @property
     def datadisk(self) -> DataDisk:
@@ -384,7 +391,10 @@ class OSManager(JobGroup):
             raise HassOSUpdatePendingRebootError(_LOGGER.warning, version=str(version))
 
         # Fetch files from internet
-        ota_url = self._get_download_url(version)
+        if self.sys_os_update_repo:
+            ota_url = (await self.releases.get(version)).url
+        else:
+            ota_url = self._get_download_url(version)
         int_ota = Path(self.sys_config.path_tmp, f"hassos-{version!s}.raucb")
         ext_ota = Path(self.sys_config.path_extern_tmp, int_ota.name)
 
