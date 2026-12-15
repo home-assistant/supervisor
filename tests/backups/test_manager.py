@@ -2077,7 +2077,7 @@ async def test_freeze_app_error_waits_for_other_apps(
         # The failed app does not end the freeze while the other one is busy
         assert not freeze_task.done()
         assert not thaw_task.done()
-        assert calls == []
+        assert not calls
 
         finish_slow.set()
         with pytest.raises(AppsError):
