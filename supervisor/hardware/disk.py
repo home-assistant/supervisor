@@ -209,7 +209,10 @@ class HwDisk(CoreSysAttributes):
         Must be run in executor.
         """
         mount_source = self._get_mount_source(str(path))
-        if not mount_source or mount_source == "overlay":
+        if mount_source is None:
+            _LOGGER.warning("%s is not a mount point, can't find its disk", path)
+            return None
+        if mount_source == "overlay":
             return None
 
         mount_source_path = Path(mount_source)
