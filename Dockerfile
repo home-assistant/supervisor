@@ -22,7 +22,7 @@ RUN \
         openssl \
         yaml \
     \
-    && pip3 install uv==0.13.14
+    && pip3 install uv==0.13.15
 
 #############################################
 # Install requirements and build Supervisor #
