@@ -1028,7 +1028,14 @@ class BackupManager(FileConfiguration, JobGroup):
 
         # Run all pre-backup tasks for apps
         self._change_stage(BackupJobStage.APPS)
-        await asyncio.gather(*[app.begin_backup() for app in running_apps])
+        # Wait for all apps even if one fails. A thaw must not start while an
+        # app is still stopping, it would not be started again
+        results = await asyncio.gather(
+            *[app.begin_backup() for app in running_apps], return_exceptions=True
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     @Job(
         name=JOB_THAW_ALL,

@@ -28,6 +28,7 @@ from supervisor.docker.const import ContainerState
 from supervisor.docker.homeassistant import DockerHomeAssistant
 from supervisor.docker.monitor import DockerContainerStateEvent
 from supervisor.exceptions import (
+    AppsError,
     BackupError,
     BackupFileExistError,
     BackupFileNotFoundError,
@@ -2033,6 +2034,61 @@ async def test_thaw_during_freeze_waits_for_freeze(
         await thaw_task
 
     assert calls == ["begin_backup started", "begin_backup done", "end_backup"]
+    assert coresys.core.state == CoreState.RUNNING
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data", "path_extern")
+async def test_freeze_app_error_waits_for_other_apps(
+    coresys: CoreSys,
+    install_app_ssh: App,
+    install_app_example: App,
+    ha_ws_client: AsyncMock,
+):
+    """Test freeze waits for all apps if one fails, so thaw undoes all of them."""
+    await coresys.core.set_state(CoreState.RUNNING)
+    coresys.hardware.disk.get_disk_free_space = lambda x: 5000
+    ha_ws_client.ha_version = AwesomeVersion("2022.1.0")
+
+    slow_started = asyncio.Event()
+    finish_slow = asyncio.Event()
+    calls: list[str] = []
+
+    async def mock_begin_backup(app: App) -> bool:
+        if app is install_app_example:
+            raise AppsError("pre-backup command failed")
+        slow_started.set()
+        await finish_slow.wait()
+        calls.append("begin_backup done")
+        return True
+
+    async def mock_end_backup(app: App) -> None:
+        calls.append(f"end_backup {app.slug}")
+
+    with (
+        patch.object(App, "is_running", new=AsyncMock(return_value=True)),
+        patch.object(App, "begin_backup", new=mock_begin_backup),
+        patch.object(App, "end_backup", new=mock_end_backup),
+    ):
+        freeze_task = asyncio.create_task(coresys.backups.freeze_all())
+        await slow_started.wait()
+        thaw_task = asyncio.create_task(coresys.backups.thaw_all())
+        await asyncio.sleep(0.01)
+
+        # The failed app does not end the freeze while the other one is busy
+        assert not freeze_task.done()
+        assert not thaw_task.done()
+        assert calls == []
+
+        finish_slow.set()
+        with pytest.raises(AppsError):
+            await freeze_task
+        await thaw_task
+
+    assert calls[0] == "begin_backup done"
+    assert set(calls[1:]) == {
+        f"end_backup {install_app_ssh.slug}",
+        f"end_backup {install_app_example.slug}",
+    }
     assert coresys.core.state == CoreState.RUNNING
 
 
