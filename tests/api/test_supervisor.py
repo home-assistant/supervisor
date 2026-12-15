@@ -73,6 +73,45 @@ async def test_api_supervisor_info_v2_excludes_deprecated_fields(
     assert "addons_repositories" not in data
 
 
+@pytest.mark.parametrize(
+    ("env", "version_url", "os_update_repo"),
+    [
+        pytest.param({}, None, None, id="none"),
+        pytest.param(
+            {"SUPERVISOR_VERSION_URL": "https://example.org/{channel}.json"},
+            "https://example.org/{channel}.json",
+            None,
+            id="version_url",
+        ),
+        pytest.param(
+            {"SUPERVISOR_OS_UPDATE_REPO": "example/haos"},
+            None,
+            "example/haos",
+            id="os_update_repo",
+        ),
+    ],
+)
+async def test_api_supervisor_info_update_sources(
+    api_client: TestClient,
+    coresys: CoreSys,
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    version_url: str | None,
+    os_update_repo: str | None,
+) -> None:
+    """Test /supervisor/info reports update source overrides."""
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    coresys.init_update_sources()
+
+    resp = await api_client.get("/supervisor/info")
+    assert resp.status == 200
+
+    data = (await resp.json())["data"]
+    assert data["version_url"] == version_url
+    assert data["os_update_repo"] == os_update_repo
+
+
 async def test_api_supervisor_options_add_repository(
     api_client: TestClient,
     coresys: CoreSys,
