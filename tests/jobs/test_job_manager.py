@@ -1,12 +1,22 @@
 """Test the condition decorators."""
 
 import asyncio
+from pathlib import Path
 from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
 
+import supervisor
+from supervisor.backups.const import (
+    JOB_FULL_BACKUP,
+    JOB_FULL_RESTORE,
+    JOB_PARTIAL_BACKUP,
+    JOB_PARTIAL_RESTORE,
+)
 from supervisor.coresys import CoreSys
 from supervisor.exceptions import JobStartException
+from supervisor.jobs import SupervisorJob
+from supervisor.jobs.const import JOBS_BLOCKING_SUPERVISOR_STOP
 
 TEST_JOB = "test"
 
@@ -288,3 +298,76 @@ async def test_job_change_listener_error(
     assert "Error in change listener for job test_job_change_listener_error" in (
         caplog.text
     )
+
+
+async def test_wait_for_jobs(coresys: CoreSys):
+    """Test waiting for named jobs returns once all of them are done."""
+    first = coresys.jobs.new_job("test_wait_first")
+    second = coresys.jobs.new_job("test_wait_second", parent_id=None)
+    other = coresys.jobs.new_job("test_wait_other", parent_id=None)
+    release_first = asyncio.Event()
+    release_second = asyncio.Event()
+    release_other = asyncio.Event()
+
+    async def run(job: SupervisorJob, release: asyncio.Event) -> None:
+        with job.start():
+            await release.wait()
+
+    tasks = [
+        coresys.create_task(run(first, release_first)),
+        coresys.create_task(run(second, release_second)),
+        coresys.create_task(run(other, release_other)),
+    ]
+    await asyncio.sleep(0)
+
+    wait_task = coresys.create_task(
+        coresys.jobs.wait_for_jobs({"test_wait_first", "test_wait_second"})
+    )
+    await asyncio.sleep(0)
+    assert not wait_task.done()
+
+    release_first.set()
+    await tasks[0]
+    await asyncio.sleep(0)
+    assert not wait_task.done()
+
+    release_second.set()
+    await tasks[1]
+    await asyncio.wait_for(wait_task, 1)
+    assert other.done is False
+
+    release_other.set()
+    await tasks[2]
+
+
+async def test_wait_for_jobs_ignores_jobs_not_running(coresys: CoreSys):
+    """Test waiting for named jobs ignores jobs not started or already done."""
+    coresys.jobs.new_job("test_wait_not_started")
+    done = coresys.jobs.new_job("test_wait_done")
+    with done.start():
+        pass
+
+    await asyncio.wait_for(
+        coresys.jobs.wait_for_jobs({"test_wait_not_started", "test_wait_done"}), 1
+    )
+
+
+def test_jobs_blocking_supervisor_stop_are_job_names():
+    """Test every job a Supervisor stop waits for is the name of a real job."""
+    source = "".join(
+        path.read_text(encoding="utf-8")
+        for path in Path(supervisor.__file__).parent.rglob("*.py")
+        if path.name != "const.py"
+    )
+    backup_jobs = {
+        JOB_FULL_BACKUP,
+        JOB_FULL_RESTORE,
+        JOB_PARTIAL_BACKUP,
+        JOB_PARTIAL_RESTORE,
+    }
+    assert backup_jobs <= JOBS_BLOCKING_SUPERVISOR_STOP
+    assert {
+        name
+        for name in JOBS_BLOCKING_SUPERVISOR_STOP - backup_jobs
+        if f'name="{name}"' not in source
+    } == set()

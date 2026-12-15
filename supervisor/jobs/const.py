@@ -19,6 +19,32 @@ JOB_GROUP_BACKUP_MANAGER = "backup_manager"
 JOB_GROUP_DOCKER_INTERFACE = "container_{name}"
 JOB_GROUP_HOME_ASSISTANT_CORE = "home_assistant_core"
 
+# Jobs a Supervisor stop would leave half-done, e.g. Core stopped between
+# removing its old container and starting the new one. Must not list jobs
+# that wait for a Supervisor update or restart themselves.
+JOBS_BLOCKING_SUPERVISOR_STOP = frozenset(
+    {
+        "app_install",
+        "app_rebuild",
+        "app_restore",
+        "app_uninstall",
+        "app_update",
+        "backup_manager_full_backup",
+        "backup_manager_full_restore",
+        "backup_manager_partial_backup",
+        "backup_manager_partial_restore",
+        "home_assistant_core_rebuild",
+        "home_assistant_core_restart",
+        "home_assistant_core_update",
+        "os_manager_update",
+        "plugin_audio_update",
+        "plugin_cli_update",
+        "plugin_dns_update",
+        "plugin_multicast_update",
+        "plugin_observer_update",
+    }
+)
+
 
 class JobCondition(StrEnum):
     """Job condition enum."""
