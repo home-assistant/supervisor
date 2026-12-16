@@ -76,6 +76,10 @@ class GitHubReleases(CoreSysAttributes):
 
     async def get(self, version: AwesomeVersion) -> OSRelease:
         """Return the release with the version as its tag."""
+        for cached in self._releases:
+            if cached.version == version:
+                return cached
+
         url = URL_GITHUB_RELEASE_BY_TAG.format(repo=self.repo, tag=version)
         status, _, data = await self._request(url)
         if status == 404:

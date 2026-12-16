@@ -215,6 +215,19 @@ async def test_get_by_tag(coresys: CoreSys, os_update_repo: MagicMock) -> None:
     )
 
 
+async def test_get_from_cached_releases(
+    coresys: CoreSys, os_update_repo: MagicMock
+) -> None:
+    """Test a version from the cached release list is not requested again."""
+    await coresys.os.releases.latest(UpdateChannel.STABLE)
+    os_update_repo.reset_mock()
+
+    release = await coresys.os.releases.get(AwesomeVersion("17.0"))
+
+    assert release.url == _url("17.0")
+    os_update_repo.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("response", "match"),
     [
