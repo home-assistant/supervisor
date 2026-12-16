@@ -45,10 +45,14 @@ from ..coresys import CoreSysAttributes
 from ..dbus.const import DBUS_OBJECT_BASE
 from ..dbus.udisks2.block import UDisks2Block
 from ..dbus.udisks2.drive import UDisks2Drive
+from ..docker.const import ADDON_BUILDER_IMAGE
+from ..docker.manager import DockerDiskUsage
+from ..docker.utils import split_image_tag
 from ..exceptions import (
     APIDBMigrationInProgress,
     APIError,
     DBusObjectError,
+    DockerError,
     HostContainerLogEpochError,
     HostJournalGatewaydRequestError,
     HostLogError,
@@ -603,22 +607,160 @@ class APIHost(CoreSysAttributes):
             },
             max_depth,
         )
+        system: dict[str, Any] = {
+            "id": "system",
+            "label": "System",
+            "used_bytes": used - sum(path["used_bytes"] for path in known_paths),
+        }
+        if max_depth > 1:
+            system[ATTR_CHILDREN] = await self._system_children(
+                system["used_bytes"], max_depth
+            )
+
         return {
             # this can be the disk/partition ID in the future
             "id": "root",
             "label": "Root",
             "total_bytes": total,
             "used_bytes": used,
-            ATTR_CHILDREN: [
-                {
-                    "id": "system",
-                    "label": "System",
-                    "used_bytes": used
-                    - sum(path["used_bytes"] for path in known_paths),
-                },
-                *known_paths,
-            ],
+            ATTR_CHILDREN: [system, *known_paths],
         }
+
+    async def _system_children(
+        self, system_used: int, max_depth: int
+    ) -> list[dict[str, Any]]:
+        """Break down the system usage into what can be attributed."""
+        disk = self.sys_hardware.disk
+        children: list[dict[str, Any]] = []
+
+        try:
+            docker_usage = await self.sys_docker.disk_usage()
+        except DockerError:
+            pass
+        else:
+            images: dict[str, Any] = {
+                "id": "docker_images",
+                "label": "Docker images",
+                "used_bytes": docker_usage.images_size,
+            }
+            if max_depth > 2:
+                images[ATTR_CHILDREN] = self._docker_image_groups(docker_usage)
+            children += [
+                images,
+                {
+                    "id": "docker_containers",
+                    "label": "Docker containers",
+                    "used_bytes": docker_usage.containers_size,
+                },
+                {
+                    "id": "docker_build_cache",
+                    "label": "Docker build cache",
+                    "used_bytes": docker_usage.build_cache_size,
+                },
+            ]
+
+        # Only HAOS guarantees the swap file is on the data disk
+        if self.sys_os.available:
+            children.append(
+                {
+                    "id": "swap",
+                    "label": "Swap",
+                    "used_bytes": await self.sys_run_in_executor(
+                        disk.get_swap_file_size
+                    ),
+                }
+            )
+
+        children.append(
+            {
+                "id": "reserved",
+                "label": "Reserved",
+                "used_bytes": await self.sys_run_in_executor(
+                    disk.get_reserved_space, self.sys_config.path_supervisor
+                ),
+            }
+        )
+
+        attributed = sum(child["used_bytes"] for child in children)
+        if attributed > system_used:
+            # E.g. Docker's data root on another filesystem (Supervised)
+            _LOGGER.debug(
+                "Attributed system usage (%d bytes) exceeds system usage (%d bytes)",
+                attributed,
+                system_used,
+            )
+        children.append(
+            {
+                "id": "other",
+                "label": "Other",
+                "used_bytes": max(system_used - attributed, 0),
+            }
+        )
+        return children
+
+    def _docker_image_groups(self, usage: DockerDiskUsage) -> list[dict[str, Any]]:
+        """Group Docker images by what they belong to, by unique size."""
+        core_versions: list[tuple[str | None, Any]] = [
+            (self.sys_homeassistant.image, self.sys_homeassistant.version),
+            (
+                self.sys_supervisor.image or self.sys_supervisor.default_image,
+                self.sys_supervisor.version,
+            ),
+            *(
+                (plugin.image, plugin.version)
+                for plugin in self.sys_plugins.all_plugins
+            ),
+        ]
+        app_versions: list[tuple[str | None, Any]] = [
+            (app.image, app.version) for app in self.sys_apps.installed
+        ]
+        core_images = {image for image, _ in core_versions if image}
+        # Not in core_images: users run other docker:* images, e.g. docker:dind
+        core_current = {
+            f"{image}:{version}"
+            for image, version in core_versions
+            if image and version
+        } | {f"{ADDON_BUILDER_IMAGE}:{self.sys_docker.info.builder_version_tag}"}
+        app_images = {image for image, _ in app_versions if image}
+        app_current = {
+            f"{image}:{version}" for image, version in app_versions if image and version
+        }
+
+        labels = {
+            "core_images": "Home Assistant images",
+            "app_images": "App images",
+            "other_images": "Other images",
+            "unused_images": "Unused images",
+        }
+        sizes = dict.fromkeys(labels, 0)
+        for image in usage.images:
+            tags = set(image.repo_tags)
+            repositories = {split_image_tag(tag)[0] for tag in tags}
+            # Containers is -1 when Docker did not count them; assume in use
+            in_use = image.containers != 0
+            if tags & core_current or (in_use and repositories & core_images):
+                group = "core_images"
+            elif tags & app_current or (in_use and repositories & app_images):
+                group = "app_images"
+            elif in_use:
+                group = "other_images"
+            else:
+                group = "unused_images"
+            sizes[group] += image.unique_size
+
+        groups = [
+            {"id": group, "label": labels[group], "used_bytes": size}
+            for group, size in sizes.items()
+        ]
+        # Layers shared between images are not part of any unique size
+        groups.append(
+            {
+                "id": "shared_layers",
+                "label": "Shared layers",
+                "used_bytes": max(usage.images_size - sum(sizes.values()), 0),
+            }
+        )
+        return groups
 
     async def _mount_disk_usage_data(
         self, request: web.Request, name: str

@@ -437,3 +437,35 @@ async def test_dir_walker_oserror_reporting_can_be_gated(coresys: CoreSys):
     with patch.object(coresys.resolution, "check_oserror") as check:
         coresys.hardware.disk.get_dir_structure_sizes(path, 2)
     check.assert_called_once()
+
+
+def test_get_swap_file_size(coresys: CoreSys, tmp_path: Path):
+    """Test only swap files count, zram and partitions do not."""
+    proc_swaps = tmp_path / "swaps"
+    proc_swaps.write_text(
+        "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+        "/mnt/data/swapfile                      file\t\t2097148\t\t0\t\t-2\n"
+        "/dev/zram0                              partition\t4720124\t\t744172\t\t100\n"
+        "/dev/sda3                               partition\t1048576\t\t0\t\t-3\n",
+        encoding="utf-8",
+    )
+
+    with patch("supervisor.hardware.disk._PROC_SWAPS", proc_swaps):
+        assert coresys.hardware.disk.get_swap_file_size() == 2097148 * 1024
+
+
+def test_get_swap_file_size_unreadable(coresys: CoreSys, tmp_path: Path):
+    """Test an unreadable swap list counts as no swap."""
+    with patch("supervisor.hardware.disk._PROC_SWAPS", tmp_path / "missing"):
+        assert coresys.hardware.disk.get_swap_file_size() == 0
+
+
+def test_get_reserved_space(coresys: CoreSys, tmp_path: Path):
+    """Test reserved space is free blocks that only root may use."""
+    with patch(
+        "supervisor.hardware.disk.os.statvfs",
+        return_value=MagicMock(f_bfree=1500, f_bavail=1000, f_frsize=4096),
+    ) as statvfs:
+        assert coresys.hardware.disk.get_reserved_space(tmp_path) == 500 * 4096
+
+    statvfs.assert_called_once_with(tmp_path)

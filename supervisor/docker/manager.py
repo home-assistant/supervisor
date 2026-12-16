@@ -13,6 +13,7 @@ import logging
 import os
 from pathlib import Path, PurePath
 import re
+import time
 from typing import Any, Final, Self, cast
 
 import aiodocker
@@ -71,6 +72,8 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 MIN_SUPPORTED_DOCKER: Final = AwesomeVersion("24.0.0")
 DOCKER_NETWORK_HOST: Final = "host"
+DISK_USAGE_CACHE_SECONDS: Final = 60
+DISK_USAGE_TIMEOUT: Final = 60
 RE_IMPORT_IMAGE_STREAM = re.compile(r"(^Loaded image ID: |^Loaded image: )(.+)$")
 RE_PORT_CONFLICT_ERROR = re.compile(
     r"^failed to set up container networking: .*"
@@ -93,6 +96,77 @@ class CommandReturn:
 
     exit_code: int
     log: list[str]
+
+
+@dataclass(slots=True, frozen=True)
+class DockerImageUsage:
+    """Disk usage of a Docker image."""
+
+    repo_tags: list[str]
+    unique_size: int
+    containers: int
+
+
+@dataclass(slots=True, frozen=True)
+class DockerDiskUsage:
+    """Disk usage of Docker images, containers and build cache."""
+
+    images: list[DockerImageUsage]
+    images_size: int
+    containers_size: int
+    build_cache_size: int
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DockerDiskUsage:
+        """Create from a verbose Docker disk usage response."""
+        # API 1.52+ nests items and totals in *Usage, older ones use flat lists
+        if "ImageUsage" in data:
+            image_usage = data["ImageUsage"] or {}
+            image_records = image_usage.get("Items") or []
+            layers_size = image_usage.get("TotalSize")
+        else:
+            image_records = data.get("Images") or []
+            layers_size = data.get("LayersSize")
+
+        if "ContainerUsage" in data:
+            container_records = (data["ContainerUsage"] or {}).get("Items") or []
+        else:
+            container_records = data.get("Containers") or []
+
+        images = [
+            DockerImageUsage(
+                repo_tags=record.get("RepoTags") or [],
+                # SharedSize is -1 when Docker did not compute it
+                unique_size=record.get("Size", 0) - max(record.get("SharedSize", 0), 0),
+                containers=record.get("Containers", 0),
+            )
+            for record in image_records
+        ]
+        return cls(
+            images=images,
+            images_size=layers_size
+            if layers_size is not None
+            else sum(image.unique_size for image in images),
+            containers_size=sum(
+                record.get("SizeRw") or 0 for record in container_records
+            ),
+            build_cache_size=sum(
+                record.get("Size") or 0
+                for record in _build_cache_records(data)
+                if not record.get("Shared")
+            ),
+        )
+
+
+def _build_cache_records(data: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Return the build cache records of a Docker disk usage response."""
+    # API 1.52+ lists records in BuildCacheUsage.Items, older ones in BuildCache
+    if "BuildCacheUsage" in data:
+        return (data["BuildCacheUsage"] or {}).get("Items") or []
+    if "BuildCache" in data:
+        return data["BuildCache"] or []
+    _LOGGER.debug("Docker disk usage response has no build cache records")
+    return []
 
 
 @dataclass(slots=True, frozen=True)
@@ -123,6 +197,11 @@ class DockerInfo:
             data.get("CgroupVersion", "1"),
             cpu_rt_supported,
         )
+
+    @property
+    def builder_version_tag(self) -> str:
+        """Return the tag of the app builder image matching this Docker version."""
+        return f"{self.version.major}.{self.version.minor}.{self.version.micro}-cli"
 
     @property
     def supported_version(self) -> bool:
@@ -284,6 +363,7 @@ class DockerAPI(CoreSysAttributes):
 
         self._network: DockerNetwork | None = None
         self._info: DockerInfo | None = None
+        self._disk_usage: tuple[float, DockerDiskUsage] | None = None
         self.config: DockerConfig = DockerConfig()
         self._monitor: DockerMonitor = DockerMonitor(coresys, self.docker)
         self._manifest_fetcher: RegistryManifestFetcher = RegistryManifestFetcher(
@@ -846,15 +926,39 @@ class DockerAPI(CoreSysAttributes):
         data = await self.docker._query_json(  # pylint: disable=protected-access
             "system/df", params={"type": "build-cache", "verbose": "1"}
         )
-        # API 1.52+ lists records in BuildCacheUsage.Items, older ones in BuildCache
-        if "BuildCacheUsage" in data:
-            records = (data["BuildCacheUsage"] or {}).get("Items")
-        elif "BuildCache" in data:
-            records = data["BuildCache"]
-        else:
-            _LOGGER.debug("Docker disk usage response has no build cache records")
-            records = None
-        return {record["ID"]: record for record in records or []}
+        return {record["ID"]: record for record in _build_cache_records(data)}
+
+    async def disk_usage(self) -> DockerDiskUsage:
+        """Return disk usage of images, containers and build cache.
+
+        The result is cached briefly, computing container sizes is expensive.
+        Volumes are left out, sizing them walks every volume.
+        """
+        if (
+            self._disk_usage is not None
+            and time.monotonic() - self._disk_usage[0] < DISK_USAGE_CACHE_SECONDS
+        ):
+            return self._disk_usage[1]
+
+        try:
+            # Docker takes the type filter as a repeated query parameter, which
+            # aiodocker's params mapping can't express
+            data = await self.docker._query_json(  # pylint: disable=protected-access
+                "system/df?type=image&type=container&type=build-cache&verbose=1",
+                timeout=ClientTimeout(total=DISK_USAGE_TIMEOUT),
+            )
+        except TimeoutError as err:
+            raise DockerTimeoutError(
+                "Timeout reading Docker disk usage", _LOGGER.warning
+            ) from err
+        except aiodocker.DockerError as err:
+            raise DockerError(
+                f"Can't read Docker disk usage: {err}", _LOGGER.warning
+            ) from err
+
+        usage = DockerDiskUsage.from_dict(data)
+        self._disk_usage = (time.monotonic(), usage)
+        return usage
 
     async def _prune_released_build_cache(
         self, before: dict[str, dict[str, Any]]

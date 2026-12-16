@@ -2,16 +2,17 @@
 
 import asyncio
 from collections.abc import AsyncGenerator
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 import errno
 import gc
 import time
 from typing import Any
-from unittest.mock import ANY, MagicMock, PropertyMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, patch
 from zoneinfo import ZoneInfo
 
+import aiodocker
 from aiohttp import ClientPayloadError, ClientSession, web
 from aiohttp.test_utils import TestClient
 from dbus_fast import DBusError, ErrorType
@@ -19,6 +20,7 @@ import pytest
 import time_machine
 
 from supervisor.api.host import APIHost
+from supervisor.apps.app import App
 from supervisor.coresys import CoreSys
 from supervisor.dbus.const import UnitActiveState
 from supervisor.dbus.resolved import Resolved
@@ -1027,6 +1029,7 @@ async def test_disk_usage_api_with_custom_depth(
     with (
         patch.object(coresys.hardware.disk, "disk_usage") as mock_disk_usage,
         patch.object(coresys.hardware.disk, "get_dir_sizes") as mock_dir_sizes,
+        patch.object(coresys.hardware.disk, "get_reserved_space", return_value=0),
     ):
         mock_disk_usage.return_value = (1000000000, 500000000, 500000000)
 
@@ -2048,3 +2051,184 @@ async def test_api_host_disks_groups_partitions_by_disk(
         (disk["dev_path"], [part["device"] for part in disk["partitions"]])
         for disk in result["data"]["disks"]
     ] == [("/dev/mmcblk1", ["/dev/mmcblk1p1", "/dev/mmcblk1p3"])]
+
+
+def _system_disk_usage_mocks(
+    coresys: CoreSys, swap: int = 2000, reserved: int = 1500
+) -> ExitStack:
+    """Patch disk reads for a system disk with 50000 bytes of system usage."""
+    stack = ExitStack()
+    disk = coresys.hardware.disk
+    stack.enter_context(
+        patch.object(disk, "disk_usage", return_value=(100000, 0, 40000))
+    )
+    stack.enter_context(
+        patch.object(
+            disk,
+            "get_dir_sizes",
+            return_value=[
+                {"id": "apps_data", "label": "apps_data", "used_bytes": 10000}
+            ],
+        )
+    )
+    stack.enter_context(patch.object(disk, "get_swap_file_size", return_value=swap))
+    stack.enter_context(patch.object(disk, "get_reserved_space", return_value=reserved))
+    return stack
+
+
+def _image(tags: list[str], size: int, shared: int, containers: int) -> dict:
+    """Return an image record of Docker's disk usage endpoint."""
+    return {
+        "Id": f"sha256:{size}",
+        "RepoTags": tags,
+        "Size": size,
+        "SharedSize": shared,
+        "Containers": containers,
+    }
+
+
+@pytest.mark.usefixtures("os_available")
+async def test_disk_usage_api_system_breakdown(
+    api_client_with_prefix: tuple[TestClient, str],
+    coresys: CoreSys,
+    install_app_example: App,
+    build_cache_query: AsyncMock,
+):
+    """Test system usage is broken down into Docker, swap, reserved and other."""
+    api_client, prefix = api_client_with_prefix
+    core = coresys.homeassistant
+    build_cache_query.return_value = {
+        "ImageUsage": {
+            "TotalSize": 3400,
+            "Items": [
+                _image([f"{core.image}:{core.version}"], 1000, 100, 1),
+                _image([f"{core.image}:2020.1.0"], 800, 100, 0),
+                # Stopped app: no container, still current
+                _image(
+                    [f"{install_app_example.image}:{install_app_example.version}"],
+                    500,
+                    0,
+                    0,
+                ),
+                _image(
+                    [f"docker:{coresys.docker.info.builder_version_tag}"], 200, 0, 0
+                ),
+                _image(["docker:20.10.0-cli"], 300, 0, 0),
+                # Running user image of the builder repository
+                _image(["docker:dind"], 150, 0, 1),
+                _image(["portainer/portainer-ce:2"], 400, 0, 1),
+                _image(["postgres:17"], 100, 0, 0),
+                _image([], 50, 0, 0),
+            ],
+        },
+        "ContainerUsage": {"Items": [{"SizeRw": 10}, {"SizeRw": 20}]},
+        "BuildCacheUsage": {
+            "Items": [
+                {"ID": "a", "Size": 40, "Shared": False},
+                {"ID": "b", "Size": 60, "Shared": True},
+            ]
+        },
+    }
+
+    with _system_disk_usage_mocks(coresys):
+        resp = await api_client.get(f"{prefix}/host/disks/default/usage?max_depth=3")
+
+    assert resp.status == 200
+    result = await resp.json()
+    assert result["data"]["children"][0] == {
+        "id": "system",
+        "label": "System",
+        "used_bytes": 50000,
+        "children": [
+            {
+                "id": "docker_images",
+                "label": "Docker images",
+                "used_bytes": 3400,
+                "children": [
+                    {
+                        "id": "core_images",
+                        "label": "Home Assistant images",
+                        "used_bytes": 1100,
+                    },
+                    {"id": "app_images", "label": "App images", "used_bytes": 500},
+                    {"id": "other_images", "label": "Other images", "used_bytes": 550},
+                    {
+                        "id": "unused_images",
+                        "label": "Unused images",
+                        "used_bytes": 1150,
+                    },
+                    {
+                        "id": "shared_layers",
+                        "label": "Shared layers",
+                        "used_bytes": 100,
+                    },
+                ],
+            },
+            {
+                "id": "docker_containers",
+                "label": "Docker containers",
+                "used_bytes": 30,
+            },
+            {
+                "id": "docker_build_cache",
+                "label": "Docker build cache",
+                "used_bytes": 40,
+            },
+            {"id": "swap", "label": "Swap", "used_bytes": 2000},
+            {"id": "reserved", "label": "Reserved", "used_bytes": 1500},
+            {"id": "other", "label": "Other", "used_bytes": 43030},
+        ],
+    }
+    build_cache_query.assert_called_once_with(
+        "system/df?type=image&type=container&type=build-cache&verbose=1",
+        timeout=ANY,
+    )
+
+
+@pytest.mark.parametrize(
+    ("query", "has_children"),
+    [
+        pytest.param("", False, id="depth-default"),
+        pytest.param("?max_depth=2", True, id="depth-2"),
+    ],
+)
+async def test_disk_usage_api_system_breakdown_depth(
+    api_client_with_prefix: tuple[TestClient, str],
+    coresys: CoreSys,
+    build_cache_query: AsyncMock,
+    query: str,
+    has_children: bool,
+):
+    """Test the system breakdown needs depth 2 and image groups depth 3."""
+    api_client, prefix = api_client_with_prefix
+    build_cache_query.return_value = {"ImageUsage": {"TotalSize": 1000, "Items": []}}
+
+    with _system_disk_usage_mocks(coresys):
+        resp = await api_client.get(f"{prefix}/host/disks/default/usage{query}")
+
+    assert resp.status == 200
+    system = (await resp.json())["data"]["children"][0]
+    assert ("children" in system) is has_children
+    assert all("children" not in child for child in system.get("children", []))
+    assert build_cache_query.called is has_children
+
+
+async def test_disk_usage_api_system_breakdown_docker_error(
+    api_client_with_prefix: tuple[TestClient, str],
+    coresys: CoreSys,
+    build_cache_query: AsyncMock,
+    caplog: pytest.LogCaptureFixture,
+):
+    """Test the breakdown without Docker and swap, with other clamped at zero."""
+    api_client, prefix = api_client_with_prefix
+    build_cache_query.side_effect = aiodocker.DockerError(500, {"message": "boom"})
+
+    with _system_disk_usage_mocks(coresys, reserved=60000):
+        resp = await api_client.get(f"{prefix}/host/disks/default/usage?max_depth=3")
+
+    assert resp.status == 200
+    assert (await resp.json())["data"]["children"][0]["children"] == [
+        {"id": "reserved", "label": "Reserved", "used_bytes": 60000},
+        {"id": "other", "label": "Other", "used_bytes": 0},
+    ]
+    assert "Can't read Docker disk usage" in caplog.text
