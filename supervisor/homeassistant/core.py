@@ -206,25 +206,40 @@ class HomeAssistantCore(JobGroup):
             return
 
         _LOGGER.info("Setting up Home Assistant landingpage")
-        install_image = self.sys_homeassistant.install_image
         while True:
-            try:
-                await self.instance.install(LANDINGPAGE, image=install_image)
-                break
-            except DockerError, JobException:
-                pass
-            except Exception as err:  # pylint: disable=broad-except
-                await async_capture_exception(err)
+            # Pull only an image the custom version file names
+            if not (
+                self.sys_homeassistant.override_image
+                or self.sys_homeassistant.default_image_known
+            ):
+                await self.sys_updater.reload()
+
+            if (
+                self.sys_homeassistant.override_image
+                or self.sys_homeassistant.default_image_known
+            ):
+                install_image = self.sys_homeassistant.install_image
+                try:
+                    await self.instance.install(LANDINGPAGE, image=install_image)
+                except DockerError, JobException:
+                    pass
+                except Exception as err:  # pylint: disable=broad-except
+                    await async_capture_exception(err)
+                else:
+                    self.sys_homeassistant.version = LANDINGPAGE
+                    self.sys_homeassistant.set_image(install_image)
+                    await self.sys_homeassistant.save_data()
+                    return
+            else:
+                _LOGGER.warning(
+                    "Home Assistant image unknown until the version file is fetched"
+                )
 
             _LOGGER.warning(
                 "Failed to install landingpage, retrying after %ssec",
                 INSTALL_RETRY_WAIT_SECS,
             )
             await asyncio.sleep(INSTALL_RETRY_WAIT_SECS)
-
-        self.sys_homeassistant.version = LANDINGPAGE
-        self.sys_homeassistant.set_image(install_image)
-        await self.sys_homeassistant.save_data()
 
     async def _check_image(self, version: AwesomeVersion) -> None:
         """Ensure Core uses the default image for this system."""

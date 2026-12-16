@@ -1226,6 +1226,39 @@ async def test_core_load_version_url_stop_error_keeps_image(
     assert coresys.homeassistant.image == "ghcr.io/example/qemux86-64-homeassistant"
 
 
+async def test_install_landingpage_version_url_waits_for_image(
+    coresys: CoreSys, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """Test landingpage install waits for the image of a custom version file."""
+    monkeypatch.setenv("SUPERVISOR_VERSION_URL", "https://example.org/{channel}.json")
+    coresys.init_update_sources()
+    coresys.updater._data[ATTR_IMAGE] = {}  # pylint: disable=protected-access
+
+    async def fetch_on_second_reload() -> None:
+        if reload.await_count == 2:
+            coresys.updater._data[ATTR_IMAGE] = {  # pylint: disable=protected-access
+                ATTR_HOMEASSISTANT: "ghcr.io/example/{machine}-homeassistant"
+            }
+
+    with (
+        patch.object(DockerHomeAssistant, "attach", side_effect=DockerError),
+        patch.object(DockerHomeAssistant, "install") as install,
+        patch.object(Updater, "reload", side_effect=fetch_on_second_reload) as reload,
+        patch("supervisor.homeassistant.core.asyncio.sleep") as sleep,
+    ):
+        await coresys.homeassistant.core.install_landingpage()
+
+    assert reload.await_count == 2
+    sleep.assert_awaited_once_with(30)
+    install.assert_called_once_with(
+        LANDINGPAGE, image="ghcr.io/example/qemux86-64-homeassistant"
+    )
+    assert "Home Assistant image unknown until the version file is fetched" in (
+        caplog.text
+    )
+    assert coresys.homeassistant.image == "ghcr.io/example/qemux86-64-homeassistant"
+
+
 async def test_install_landingpage_uses_overridden_image(coresys: CoreSys):
     """Test landingpage install pulls the user-overridden image."""
     coresys.homeassistant.set_image("myorg/qemux86-64-homeassistant")
