@@ -1058,22 +1058,27 @@ class BackupManager(FileConfiguration, JobGroup):
             self._change_stage(BackupJobStage.HOME_ASSISTANT)
             await self.sys_homeassistant.end_backup()
 
+            # Wait for all apps even if one fails, so none is still in progress
+            # when the job group is released
             self._change_stage(BackupJobStage.APPS)
-            app_start_tasks: list[asyncio.Task] = [
-                task
-                for task in await asyncio.gather(
-                    *[app.end_backup() for app in running_apps]
-                )
-                if task
-            ]
+            results = await asyncio.gather(
+                *[app.end_backup() for app in running_apps], return_exceptions=True
+            )
         finally:
             await self.sys_core.set_state(CoreState.RUNNING)
             self._thaw_event.clear()
             self._thaw_task = None
 
+        app_start_tasks = [
+            result for result in results if isinstance(result, asyncio.Task)
+        ]
         if app_start_tasks:
             self._change_stage(BackupJobStage.AWAIT_APP_RESTARTS)
             await asyncio.gather(*app_start_tasks, return_exceptions=True)
+
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     @Job(
         name="backup_manager_signal_thaw",

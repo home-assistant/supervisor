@@ -2134,6 +2134,49 @@ async def test_freeze_app_error_waits_for_other_apps(
 
 
 @pytest.mark.usefixtures("tmp_supervisor_data", "path_extern")
+async def test_thaw_app_error_waits_for_other_apps(
+    coresys: CoreSys,
+    install_app_ssh: App,
+    install_app_example: App,
+    ha_ws_client: AsyncMock,
+):
+    """Test thaw waits for app restarts if another app fails to thaw."""
+    await coresys.core.set_state(CoreState.RUNNING)
+    coresys.hardware.disk.get_disk_free_space = lambda x: 5000
+    ha_ws_client.ha_version = AwesomeVersion("2022.1.0")
+
+    finish_start = asyncio.Event()
+
+    async def mock_begin_backup(_: App) -> bool:
+        return True
+
+    async def mock_end_backup(app: App) -> asyncio.Task | None:
+        if app is install_app_example:
+            raise AppsError("post-backup command failed")
+        return asyncio.create_task(finish_start.wait())
+
+    with (
+        patch.object(App, "is_running", new=AsyncMock(return_value=True)),
+        patch.object(App, "begin_backup", new=mock_begin_backup),
+        patch.object(App, "end_backup", new=mock_end_backup),
+    ):
+        await coresys.backups.freeze_all()
+        thaw_task = asyncio.create_task(coresys.backups.thaw_all())
+        await asyncio.sleep(0.01)
+
+        # The failed app does not end the thaw while the other one is starting
+        assert not thaw_task.done()
+        assert coresys.backups.active_job is not None
+
+        finish_start.set()
+        with pytest.raises(AppsError):
+            await thaw_task
+
+    assert coresys.backups.active_job is None
+    assert coresys.core.state == CoreState.RUNNING
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data", "path_extern")
 async def test_thaw_during_backup_fails_immediately(coresys: CoreSys):
     """Test a thaw requested during a normal backup does not wait for the backup."""
     await coresys.core.set_state(CoreState.RUNNING)
