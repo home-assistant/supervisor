@@ -296,6 +296,18 @@ async def test_block_till_done_logs_pending_tasks(
             id="invalid_repo",
         ),
         pytest.param(
+            {"SUPERVISOR_OS_UPDATE_REPO": "example/haos.os"},
+            None,
+            "example/haos.os",
+            id="repo_with_dot",
+        ),
+        *(
+            pytest.param(
+                {"SUPERVISOR_OS_UPDATE_REPO": repo}, None, None, id=f"invalid_{repo}"
+            )
+            for repo in ("../..", "example/..", "example/.", "ex.ample/haos")
+        ),
+        pytest.param(
             {"SUPERVISOR_VERSION_URL": "https://example.org/{branch}.json"},
             None,
             None,

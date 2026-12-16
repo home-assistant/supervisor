@@ -67,7 +67,8 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 BLOCK_LOG_INTERVAL = 5
 
-RE_GITHUB_REPO = re.compile(r"[\w.-]+/[\w.-]+")
+# GitHub owner names have no dots, and a repository can't be named . or ..
+RE_GITHUB_REPO = re.compile(r"[A-Za-z0-9-]+/(?!\.\.?$)[\w.-]+")
 
 
 class CoreSys:
