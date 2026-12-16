@@ -29,6 +29,7 @@ from ..utils.common import FileConfiguration
 from .app import AppStore
 from .const import FILE_HASSIO_STORE, BuiltinRepository
 from .data import StoreData
+from .git import GitExecGuard
 from .repository import Repository
 from .validate import DEFAULT_REPOSITORIES, SCHEMA_STORE_FILE
 
@@ -44,6 +45,7 @@ class StoreManager(CoreSysAttributes, FileConfiguration):
         self.coresys: CoreSys = coresys
         self.data = StoreData(coresys)
         self._repositories: dict[str, Repository] = {}
+        self.git_exec: GitExecGuard = GitExecGuard()
         self._reported_unsafe_files: set[tuple[str, Path]] = set()
 
     def first_unsafe_file_report(self, slug: str, path: Path) -> bool:
