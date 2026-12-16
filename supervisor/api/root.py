@@ -5,6 +5,7 @@ import logging
 from typing import Any
 
 from aiohttp import web
+import voluptuous as vol
 
 from ..const import (
     ATTR_ARCH,
@@ -28,10 +29,19 @@ from ..const import (
     ATTR_VERSION_LATEST,
 )
 from ..coresys import CoreSysAttributes
-from .const import ATTR_AVAILABLE_UPDATES, ATTR_PANEL_PATH, ATTR_UPDATE_TYPE
-from .utils import api_process
+from .const import (
+    ATTR_AUTO_UPDATE_SUPERVISOR,
+    ATTR_AVAILABLE_UPDATES,
+    ATTR_PANEL_PATH,
+    ATTR_UPDATE_TYPE,
+)
+from .utils import api_process, api_validate
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
+
+SCHEMA_RELOAD_UPDATES = vol.Schema(
+    {vol.Optional(ATTR_AUTO_UPDATE_SUPERVISOR, default=True): vol.Boolean()}
+)
 
 
 class APIRoot(CoreSysAttributes):
@@ -119,4 +129,7 @@ class APIRoot(CoreSysAttributes):
     @api_process
     async def reload_updates(self, request: web.Request) -> None:
         """Refresh updater update information."""
-        await self.sys_updater.reload()
+        body = await api_validate(SCHEMA_RELOAD_UPDATES, request)
+        await self.sys_updater.reload(
+            auto_update_supervisor=body[ATTR_AUTO_UPDATE_SUPERVISOR]
+        )
