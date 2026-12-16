@@ -1,4 +1,4 @@
-"""Security tests for backup tar extraction with tar filter."""
+"""Security tests for backup tar extraction."""
 
 import io
 from pathlib import Path
@@ -10,6 +10,7 @@ from securetar import SecureTarFile
 from supervisor.apps.app import App
 from supervisor.backups.backup import Backup
 from supervisor.backups.const import BackupType
+from supervisor.backups.utils import backup_tar_filter
 from supervisor.const import Folder
 from supervisor.coresys import CoreSys
 from supervisor.exceptions import BackupInvalidError
@@ -45,7 +46,7 @@ def test_path_traversal_rejected(tmp_path: Path):
         tarfile.open(tar_path, "r:gz") as tar,
         pytest.raises(tarfile.OutsideDestinationError),
     ):
-        tar.extractall(path=dest, filter="tar")
+        tar.extractall(path=dest, filter=backup_tar_filter)
 
 
 def test_symlink_write_through_rejected(tmp_path: Path):
@@ -73,7 +74,7 @@ def test_symlink_write_through_rejected(tmp_path: Path):
         tarfile.open(tar_path, "r:gz") as tar,
         pytest.raises(tarfile.OutsideDestinationError),
     ):
-        tar.extractall(path=dest, filter="tar")
+        tar.extractall(path=dest, filter=backup_tar_filter)
 
     # The evil file must not exist outside the destination
     assert not (tmp_path / "outside" / "evil.py").exists()
@@ -89,7 +90,7 @@ def test_absolute_name_stripped_and_extracted(tmp_path: Path):
     dest = tmp_path / "out"
     dest.mkdir()
     with tarfile.open(tar_path, "r:gz") as tar:
-        tar.extractall(path=dest, filter="tar")
+        tar.extractall(path=dest, filter=backup_tar_filter)
 
     # Extracted inside destination with leading / stripped
     assert (dest / "etc" / "test.conf").read_text() == "hello"
@@ -118,7 +119,7 @@ def test_valid_backup_with_internal_symlinks(tmp_path: Path):
     dest = tmp_path / "out"
     dest.mkdir()
     with tarfile.open(tar_path, "r:gz") as tar:
-        tar.extractall(path=dest, filter="tar")
+        tar.extractall(path=dest, filter=backup_tar_filter)
 
     assert (dest / "subdir" / "config.yaml").read_text() == "key: value\n"
     assert (dest / "config_link").is_symlink()
@@ -126,7 +127,7 @@ def test_valid_backup_with_internal_symlinks(tmp_path: Path):
 
 
 def test_uid_gid_preserved(tmp_path: Path):
-    """Test that tar filter preserves file ownership."""
+    """Test that the backup filter preserves file ownership."""
     info = tarfile.TarInfo(name="owned_file.txt")
     info.size = 5
     info.uid = 1000
@@ -140,7 +141,7 @@ def test_uid_gid_preserved(tmp_path: Path):
         # Extract member via filter only (don't actually extract, just check
         # the filter preserves uid/gid)
         for member in tar:
-            filtered = tarfile.tar_filter(member, str(dest))
+            filtered = backup_tar_filter(member, str(dest))
             assert filtered.uid == 1000
             assert filtered.gid == 1000
 
@@ -325,3 +326,184 @@ async def test_backup_open_normalizes_member_names(
         assert await backup.restore_folders([Folder.SSL]) is True
 
     assert (coresys.config.path_ssl / "cert.pem").read_bytes() == b"ssl"
+
+
+def _link(name: str, link_type: bytes, target: str) -> tarfile.TarInfo:
+    """Create a link member."""
+    info = tarfile.TarInfo(name=name)
+    info.type = link_type
+    info.linkname = target
+    return info
+
+
+def _file(name: str, data: bytes) -> tarfile.TarInfo:
+    """Create a regular file member."""
+    info = tarfile.TarInfo(name=name)
+    info.size = len(data)
+    return info
+
+
+@pytest.mark.parametrize(
+    ("links", "error"),
+    [
+        pytest.param(
+            [_link("hl", tarfile.LNKTYPE, "../victim")],
+            tarfile.LinkOutsideDestinationError,
+            id="relative",
+        ),
+        pytest.param(
+            [_link("hl", tarfile.LNKTYPE, "/victim")],
+            tarfile.AbsoluteLinkError,
+            id="absolute",
+        ),
+        pytest.param(
+            [
+                _link("sym", tarfile.SYMTYPE, "../victim"),
+                _link("hl", tarfile.LNKTYPE, "sym"),
+            ],
+            tarfile.LinkOutsideDestinationError,
+            id="through_symlink",
+        ),
+    ],
+)
+def test_hardlink_outside_rejected(
+    tmp_path: Path, links: list[tarfile.TarInfo], error: type[tarfile.FilterError]
+) -> None:
+    """Test that a hard link to outside the destination is rejected.
+
+    A regular file of the same name would otherwise overwrite the link target.
+    """
+    victim = tmp_path / "victim"
+    victim.write_text("original")
+    tar_path = tmp_path / "test.tar.gz"
+    _create_tar_gz(
+        tar_path, [*links, _file("hl", b"overwritten")], {"hl": b"overwritten"}
+    )
+
+    dest = tmp_path / "out"
+    dest.mkdir()
+    with tarfile.open(tar_path, "r:gz") as tar, pytest.raises(error):
+        tar.extractall(path=dest, filter=backup_tar_filter)
+
+    assert victim.read_text() == "original"
+    assert not (dest / "hl").exists()
+
+
+def test_internal_hardlink_and_outside_symlink_kept(tmp_path: Path) -> None:
+    """Test that links found in regular backups still extract."""
+    tar_path = tmp_path / "test.tar.gz"
+    _create_tar_gz(
+        tar_path,
+        [
+            _file("dir/file", b"content"),
+            _link("hardlink", tarfile.LNKTYPE, "dir/file"),
+            _link("absolute", tarfile.SYMTYPE, "/media/disk"),
+            _link("parent", tarfile.SYMTYPE, "../elsewhere"),
+        ],
+        {"dir/file": b"content"},
+    )
+
+    dest = tmp_path / "out"
+    dest.mkdir()
+    with tarfile.open(tar_path, "r:gz") as tar:
+        tar.extractall(path=dest, filter=backup_tar_filter)
+
+    assert (dest / "hardlink").samefile(dest / "dir" / "file")
+    assert (dest / "absolute").readlink() == Path("/media/disk")
+    assert (dest / "parent").readlink() == Path("../elsewhere")
+
+
+@pytest.mark.parametrize(
+    "name", ["addon.json", "image.tar", "data", "config", "apparmor.txt"]
+)
+async def test_app_restore_rejects_symlink_entry(
+    install_app_ssh: App, tmp_supervisor_data: Path, tmp_path: Path, name: str
+) -> None:
+    """Test that app restore rejects a symlink in place of an entry it reads."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    tar_path = tmp_supervisor_data / "addon.tar.gz"
+    _create_tar_gz(tar_path, [_link(name, tarfile.SYMTYPE, str(outside))])
+
+    tar_file = SecureTarFile(tar_path, gzip=True)
+    with pytest.raises(BackupInvalidError):
+        await install_app_ssh.restore(tar_file)
+
+
+async def test_app_restore_rejects_hardlink_outside(
+    install_app_ssh: App, tmp_supervisor_data: Path
+) -> None:
+    """Test that app restore rejects a hard link to outside the temp folder."""
+    (tmp_supervisor_data / "victim").write_text("original")
+    tar_path = tmp_supervisor_data / "addon.tar.gz"
+    _create_tar_gz(tar_path, [_link("data/hl", tarfile.LNKTYPE, "../../victim")])
+
+    tar_file = SecureTarFile(tar_path, gzip=True)
+    with pytest.raises(BackupInvalidError):
+        await install_app_ssh.restore(tar_file)
+
+
+@pytest.mark.parametrize("name", ["data", "homeassistant.json"])
+async def test_homeassistant_restore_rejects_symlink_entry(
+    coresys: CoreSys, tmp_supervisor_data: Path, tmp_path: Path, name: str
+) -> None:
+    """Test that Home Assistant restore rejects a symlink in place of an entry it reads."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "leaked.txt").write_text("secret")
+    existing = coresys.config.path_homeassistant / "existing.txt"
+    existing.write_text("keep")
+    tar_path = tmp_supervisor_data / "homeassistant.tar.gz"
+    _create_tar_gz(tar_path, [_link(name, tarfile.SYMTYPE, str(outside))])
+
+    tar_file = SecureTarFile(tar_path, gzip=True)
+    with pytest.raises(BackupInvalidError):
+        await coresys.homeassistant.restore(tar_file)
+
+    assert existing.read_text() == "keep"
+    assert not (coresys.config.path_homeassistant / "leaked.txt").exists()
+
+
+async def test_homeassistant_restore_rejects_hardlink_outside(
+    coresys: CoreSys, tmp_supervisor_data: Path
+) -> None:
+    """Test that Home Assistant restore rejects a hard link to outside the temp folder."""
+    victim = tmp_supervisor_data / "victim"
+    victim.write_text("original")
+    tar_path = tmp_supervisor_data / "homeassistant.tar.gz"
+    _create_tar_gz(
+        tar_path,
+        [_link("hl", tarfile.LNKTYPE, "../../victim"), _file("hl", b"overwritten")],
+        {"hl": b"overwritten"},
+    )
+
+    tar_file = SecureTarFile(tar_path, gzip=True)
+    with pytest.raises(BackupInvalidError):
+        await coresys.homeassistant.restore(tar_file)
+
+    assert victim.read_text() == "original"
+
+
+async def test_folder_restore_rejects_hardlink_outside(
+    coresys: CoreSys, tmp_supervisor_data: Path
+) -> None:
+    """Test that folder restore rejects a hard link to outside the folder."""
+    victim = tmp_supervisor_data / "victim"
+    victim.write_text("original")
+
+    backup_tar_path = tmp_supervisor_data / "backup.tar"
+    with tarfile.open(backup_tar_path, "w:") as outer_tar:
+        share_tar_path = tmp_supervisor_data / "share.tar.gz"
+        _create_tar_gz(
+            share_tar_path,
+            [_link("hl", tarfile.LNKTYPE, "../victim"), _file("hl", b"overwritten")],
+            {"hl": b"overwritten"},
+        )
+        outer_tar.add(share_tar_path, arcname="./share.tar.gz")
+
+    backup = Backup(coresys, backup_tar_path, "test", None)
+    backup.new("test", "2025-01-01", BackupType.PARTIAL, compressed=True)
+    async with backup.open(None):
+        assert await backup.restore_folders([Folder.SHARE]) is False
+
+    assert victim.read_text() == "original"

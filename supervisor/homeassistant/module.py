@@ -15,6 +15,7 @@ from securetar import AddFileError, SecureTarError, SecureTarFile, atomic_conten
 import voluptuous as vol
 from voluptuous.humanize import humanize_error
 
+from ..backups.utils import backup_tar_filter, reject_extracted_symlinks
 from ..const import (
     ATTR_ACCESS_TOKEN,
     ATTR_AUDIO_INPUT,
@@ -557,11 +558,12 @@ class HomeAssistant(FileConfiguration, CoreSysAttributes):
                 # extract backup
                 try:
                     with tar_file as backup:
-                        # The tar filter rejects path traversal and absolute names,
-                        # aborting restore of potentially crafted backups.
+                        # The filter rejects path traversal, absolute names and
+                        # hard links to outside of the folder, aborting restore
+                        # of potentially crafted backups.
                         backup.extractall(
                             path=temp_path,
-                            filter="tar",
+                            filter=backup_tar_filter,
                         )
                 except (tarfile.FilterError, SecureTarError) as err:
                     raise BackupInvalidError(
@@ -571,6 +573,9 @@ class HomeAssistant(FileConfiguration, CoreSysAttributes):
                     raise HomeAssistantError(
                         f"Can't read tarfile {tar_file}: {err}", _LOGGER.error
                     ) from err
+
+                # Entries read below are followed if they are symlinks
+                reject_extracted_symlinks(temp_path, ("data", "homeassistant.json"))
 
                 # Check old backup format v1
                 if not temp_data.exists():

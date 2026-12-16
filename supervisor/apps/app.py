@@ -23,6 +23,7 @@ from securetar import AddFileError, SecureTarFile, atomic_contents_add
 import voluptuous as vol
 from voluptuous.humanize import humanize_error
 
+from ..backups.utils import backup_tar_filter, reject_extracted_symlinks
 from ..bus import EventListener
 from ..const import (
     ATTR_ACCESS_TOKEN,
@@ -1966,12 +1967,19 @@ class App(AppModel):
             tmp = TemporaryDirectory(dir=self.sys_config.path_tmp)
             try:
                 with tar_file as backup:
-                    # The tar filter rejects path traversal and absolute names,
-                    # aborting restore of malicious backups with such exploits.
+                    # The filter rejects path traversal, absolute names and
+                    # hard links to outside of the folder, aborting restore of
+                    # potentially crafted backups.
                     backup.extractall(
                         path=tmp.name,
-                        filter="tar",
+                        filter=backup_tar_filter,
                     )
+
+                # Entries read during restore are followed if they are symlinks
+                reject_extracted_symlinks(
+                    Path(tmp.name),
+                    ("addon.json", "image.tar", "data", "config", "apparmor.txt"),
+                )
 
                 data = read_json_file(Path(tmp.name, "addon.json"))
             except:
