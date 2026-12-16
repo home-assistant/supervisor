@@ -32,6 +32,8 @@ URL_HASSIO_APPS = "https://github.com/home-assistant/apps"
 URL_HASSIO_APPS_LEGACY = "https://github.com/home-assistant/addons"
 URL_HASSIO_APPARMOR = "https://version.home-assistant.io/apparmor_{channel}.txt"
 URL_HASSIO_VERSION = "https://version.home-assistant.io/{channel}.json"
+URL_GITHUB_RELEASES = "https://api.github.com/repos/{repo}/releases?per_page=100"
+URL_GITHUB_RELEASE_BY_TAG = "https://api.github.com/repos/{repo}/releases/tags/{tag}"
 
 SUPERVISOR_DATA = Path("/data")
 
@@ -123,6 +125,8 @@ ENV_SUPERVISOR_MACHINE = "SUPERVISOR_MACHINE"
 ENV_SUPERVISOR_NAME = "SUPERVISOR_NAME"
 ENV_SUPERVISOR_SHARE = "SUPERVISOR_SHARE"
 ENV_SUPERVISOR_CPU_RT = "SUPERVISOR_CPU_RT"
+ENV_SUPERVISOR_VERSION_URL = "SUPERVISOR_VERSION_URL"
+ENV_SUPERVISOR_OS_UPDATE_REPO = "SUPERVISOR_OS_UPDATE_REPO"
 
 REQUEST_FROM: RequestKey[Any] = RequestKey("HASSIO_FROM")
 
@@ -322,6 +326,7 @@ ATTR_ONLINE_CPUS = "online_cpus"
 ATTR_OPERATING_SYSTEM = "operating_system"
 ATTR_OPERATION = "operation"
 ATTR_OPTIONS = "options"
+ATTR_OS_UPDATE_REPO = "os_update_repo"
 ATTR_OTA = "ota"
 ATTR_OUTPUT = "output"
 ATTR_PANEL_ADMIN = "panel_admin"
@@ -421,6 +426,7 @@ ATTR_VALID = "valid"
 ATTR_VALUE = "value"
 ATTR_VERSION = "version"
 ATTR_VERSION_TIMESTAMP = "version_timestamp"
+ATTR_VERSION_URL = "version_url"
 ATTR_VERSION_LATEST = "version_latest"
 ATTR_VERSION_PENDING = "version_pending"
 ATTR_VIDEO = "video"

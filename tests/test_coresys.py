@@ -262,3 +262,95 @@ async def test_block_till_done_logs_pending_tasks(
         await coresys.block_till_done()
 
     assert "Still waiting for task" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("env", "version_url", "os_update_repo"),
+    [
+        pytest.param({}, None, None, id="none"),
+        pytest.param(
+            {"SUPERVISOR_VERSION_URL": "https://example.org/{channel}.json"},
+            "https://example.org/{channel}.json",
+            None,
+            id="version_url",
+        ),
+        pytest.param(
+            {"SUPERVISOR_OS_UPDATE_REPO": "example/haos"},
+            None,
+            "example/haos",
+            id="os_update_repo",
+        ),
+        pytest.param(
+            {
+                "SUPERVISOR_VERSION_URL": "https://example.org/{channel}.json",
+                "SUPERVISOR_OS_UPDATE_REPO": "example/haos",
+            },
+            None,
+            None,
+            id="both",
+        ),
+        pytest.param(
+            {"SUPERVISOR_OS_UPDATE_REPO": "https://github.com/example/haos"},
+            None,
+            None,
+            id="invalid_repo",
+        ),
+        pytest.param(
+            {"SUPERVISOR_OS_UPDATE_REPO": "example/haos.os"},
+            None,
+            "example/haos.os",
+            id="repo_with_dot",
+        ),
+        *(
+            pytest.param(
+                {"SUPERVISOR_OS_UPDATE_REPO": repo}, None, None, id=f"invalid_{repo}"
+            )
+            for repo in ("../..", "example/..", "example/.", "ex.ample/haos")
+        ),
+        pytest.param(
+            {"SUPERVISOR_VERSION_URL": "https://example.org/{branch}.json"},
+            None,
+            None,
+            id="unknown_placeholder",
+        ),
+        pytest.param(
+            {"SUPERVISOR_VERSION_URL": "https://example.org/{channel.json"},
+            None,
+            None,
+            id="invalid_template",
+        ),
+        pytest.param(
+            {"SUPERVISOR_VERSION_URL": "https://example.org/{channel[branch]}.json"},
+            None,
+            None,
+            id="key_lookup",
+        ),
+        pytest.param(
+            {"SUPERVISOR_VERSION_URL": "https://example.org/{channel[4]}.json"},
+            None,
+            None,
+            id="index_lookup",
+        ),
+        pytest.param(
+            {"SUPERVISOR_VERSION_URL": "https://example.org/{channel!r}.json"},
+            None,
+            None,
+            id="conversion",
+        ),
+    ],
+)
+async def test_init_update_sources(
+    coresys: CoreSys,
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    version_url: str | None,
+    os_update_repo: str | None,
+) -> None:
+    """Test reading update source overrides from the environment."""
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    coresys.init_update_sources()
+
+    assert coresys.version_url == version_url
+    assert coresys.os_update_repo == os_update_repo

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import string
 import subprocess
 from tempfile import TemporaryDirectory
 
@@ -17,6 +18,20 @@ from awesomeversion import AwesomeVersion
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 RE_STRING: re.Pattern = re.compile(r"\x1b(\[.*?[@-~]|\].*?(\x07|\x1b\\))")
+
+
+def has_only_field(template: str, field: str) -> bool:
+    """Return True if the field is the only replacement field in a format string.
+
+    The field must have no index, attribute, conversion or format spec.
+    """
+    try:
+        return all(
+            name is None or (name == field and not spec and conversion is None)
+            for _, name, spec, conversion in string.Formatter().parse(template)
+        )
+    except ValueError:
+        return False
 
 
 def remove_colors(log: str) -> str:

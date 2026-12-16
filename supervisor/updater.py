@@ -1,5 +1,6 @@
 """Fetch last versions from webserver."""
 
+import asyncio
 from contextlib import suppress
 from datetime import timedelta
 import json
@@ -31,13 +32,41 @@ from .const import (
     UpdateChannel,
 )
 from .coresys import CoreSys, CoreSysAttributes
-from .exceptions import UpdaterError, UpdaterJobError
+from .exceptions import HassOSReleaseError, UpdaterError, UpdaterJobError
 from .jobs.const import JobConcurrency, JobThrottle
 from .jobs.decorator import Job, JobCondition
+from .os.releases import OSRelease
+from .utils import has_only_field
 from .utils.common import FileConfiguration
 from .validate import SCHEMA_UPDATER_CONFIG
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
+
+FETCH_THROTTLE_PERIOD = timedelta(seconds=30)
+CHANNEL_FETCH_ATTEMPTS = 5
+
+# Placeholder the image_* properties fill in for each image in the version file
+IMAGE_TEMPLATE_FIELDS = {
+    "core": "machine",
+    "supervisor": "arch",
+    "audio": "arch",
+    "cli": "arch",
+    "dns": "arch",
+    "observer": "arch",
+    "multicast": "arch",
+}
+
+
+def _check_image_templates(images: dict[str, Any]) -> None:
+    """Raise UpdaterError if an image uses a placeholder the Supervisor can't fill in."""
+    for name, field in IMAGE_TEMPLATE_FIELDS.items():
+        image = images[name]
+        if not isinstance(image, str) or not has_only_field(image, field):
+            raise UpdaterError(
+                f"Invalid {name} image '{image}' in version data, "
+                f"only {{{field}}} can be used",
+                _LOGGER.warning,
+            )
 
 
 class Updater(FileConfiguration, CoreSysAttributes):
@@ -81,6 +110,19 @@ class Updater(FileConfiguration, CoreSysAttributes):
         if self.sys_core.state == CoreState.RUNNING and self.sys_supervisor.need_update:
             await self.sys_supervisor.auto_update_supervisor()
 
+    async def fetch_data_for_channel(self) -> None:
+        """Fetch update data for the current channel, without any update.
+
+        Retry while the fetch is throttled, fails or stores data of a previous channel.
+        """
+        for attempt in range(CHANNEL_FETCH_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(FETCH_THROTTLE_PERIOD.total_seconds())
+            with suppress(UpdaterError):
+                if (task := await self.fetch_data()) and await task == self.channel:
+                    return
+        _LOGGER.warning("Can't fetch update data for the %s channel", self.channel)
+
     @property
     def version_homeassistant(self) -> AwesomeVersion | None:
         """Return latest version of Home Assistant."""
@@ -97,8 +139,8 @@ class Updater(FileConfiguration, CoreSysAttributes):
         upgrade_map = self.upgrade_map_hassos
         unrestricted = self.version_hassos_unrestricted
 
-        # If no upgrade map exists, fall back to unrestricted version
-        if not upgrade_map:
+        # GitHub releases have no upgrade map
+        if not upgrade_map or self.sys_os_update_repo:
             return unrestricted
 
         # If we have no unrestricted version or no current OS version, return unrestricted
@@ -232,6 +274,9 @@ class Updater(FileConfiguration, CoreSysAttributes):
     @channel.setter
     def channel(self, value: UpdateChannel):
         """Set upstream mode."""
+        # Drop the OS version from GitHub releases because it depends on the channel
+        if self.sys_os_update_repo and value != self._data[ATTR_CHANNEL]:
+            self._data.pop(ATTR_HASSOS_UNRESTRICTED, None)
         self._data[ATTR_CHANNEL] = value
 
     @property
@@ -249,6 +294,20 @@ class Updater(FileConfiguration, CoreSysAttributes):
         if connectivity:
             await self.reload()
 
+    async def _fetch_os_release(self) -> OSRelease | None:
+        """Return the newest OS release from SUPERVISOR_OS_UPDATE_REPO.
+
+        Raise HassOSReleaseError if the releases can't be fetched.
+        """
+        release = await self.sys_os.releases.latest(self.channel)
+        if not release:
+            _LOGGER.warning(
+                "No release with an update for board '%s' found in %s. No OS updates.",
+                self.sys_os.board,
+                self.sys_os_update_repo,
+            )
+        return release
+
     @Job(
         name="updater_fetch_data",
         conditions=[
@@ -258,17 +317,17 @@ class Updater(FileConfiguration, CoreSysAttributes):
             JobCondition.OS_SUPPORTED,
         ],
         on_condition=UpdaterJobError,
-        throttle_period=timedelta(seconds=30),
+        throttle_period=FETCH_THROTTLE_PERIOD,
         concurrency=JobConcurrency.REJECT,
         throttle=JobThrottle.THROTTLE,
         detach=True,
     )
-    async def fetch_data(self):
+    async def fetch_data(self) -> UpdateChannel:
         """Fetch current versions from Github.
 
-        Is a coroutine.
+        Return the channel of the stored data.
         """
-        url = URL_HASSIO_VERSION.format(channel=self.channel)
+        url = (self.sys_version_url or URL_HASSIO_VERSION).format(channel=self.channel)
         machine = self.sys_machine or "default"
 
         # Get data
@@ -309,6 +368,18 @@ class Updater(FileConfiguration, CoreSysAttributes):
         if not data or data.get(ATTR_CHANNEL) != self.channel:
             raise UpdaterError(f"Invalid data from {url}", _LOGGER.warning)
 
+        os_release = None
+        os_releases_fetched = False
+        if self.sys_os.board and self.sys_os_update_repo:
+            with suppress(HassOSReleaseError):
+                os_release = await self._fetch_os_release()
+                os_releases_fetched = True
+
+            if data[ATTR_CHANNEL] != self.channel:
+                raise UpdaterError(
+                    "Channel changed while fetching OS releases", _LOGGER.warning
+                )
+
         events = ["supervisor", "core"]
         # Collect into local dicts so a missing key leaves _data untouched
         versions: dict[str, Any] = {}
@@ -323,7 +394,10 @@ class Updater(FileConfiguration, CoreSysAttributes):
             )
 
             # Update HassOS version
-            if self.sys_os.board:
+            if os_release:
+                versions[ATTR_HASSOS_UNRESTRICTED] = os_release.version
+                events.append("os")
+            elif self.sys_os.board and not self.sys_os_update_repo:
                 versions[ATTR_OTA] = data["ota"]
                 if version := data["hassos"].get(self.sys_os.board):
                     versions[ATTR_HASSOS_UNRESTRICTED] = AwesomeVersion(version)
@@ -357,7 +431,14 @@ class Updater(FileConfiguration, CoreSysAttributes):
                 f"Can't process version data: {err}", _LOGGER.warning
             ) from err
 
+        # Store upstream data as is so a newer Supervisor can use new placeholders
+        if self.sys_version_url:
+            _check_image_templates(data["images"])
+
         self._data.update(versions)
+        if os_releases_fetched and not os_release:
+            self._data.pop(ATTR_HASSOS_UNRESTRICTED, None)
+            events.append("os")
         self._data[ATTR_IMAGE].update(images)
 
         await self.save_data()
@@ -365,3 +446,5 @@ class Updater(FileConfiguration, CoreSysAttributes):
         # Send status update to core
         for event in events:
             self.sys_homeassistant.websocket.supervisor_update_event(event)
+
+        return UpdateChannel(data[ATTR_CHANNEL])

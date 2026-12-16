@@ -389,6 +389,10 @@ class HassOSUpdateError(HassOSError):
     """Error on update of a HassOS."""
 
 
+class HassOSReleaseError(HassOSUpdateError):
+    """Error getting an OS release from GitHub."""
+
+
 class HassOSUpdateAlreadyInstalledError(HassOSUpdateError, APIError):
     """Raise when the requested OS version is already installed."""
 

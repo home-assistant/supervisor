@@ -14,7 +14,7 @@ from dbus_fast import DBusError
 import pytest
 from time_machine import travel
 
-from supervisor.const import CpuArch
+from supervisor.const import ATTR_HOMEASSISTANT, ATTR_IMAGE, CpuArch
 from supervisor.coresys import CoreSys
 from supervisor.dbus.const import DBUS_ERR_SYSTEMD_NO_SUCH_UNIT
 from supervisor.docker.homeassistant import DockerHomeAssistant
@@ -1089,6 +1089,174 @@ async def test_core_load_allows_image_override(
     assert (
         coresys.homeassistant.image == "ghcr.io/home-assistant/odroid-n2-homeassistant"
     )
+
+
+@pytest.mark.parametrize(
+    "updater_images",
+    [
+        pytest.param({}, id="no_cached_image"),
+        pytest.param(
+            {ATTR_HOMEASSISTANT: "ghcr.io/example/{machine}-homeassistant"},
+            id="cached_image",
+        ),
+    ],
+)
+async def test_core_load_version_url_keeps_image(
+    coresys: CoreSys,
+    container: DockerContainer,
+    monkeypatch: pytest.MonkeyPatch,
+    updater_images: dict[str, str],
+) -> None:
+    """Test core keeps the downstream image while a custom default is unknown."""
+    monkeypatch.setenv("SUPERVISOR_VERSION_URL", "https://example.org/{channel}.json")
+    coresys.init_update_sources()
+    coresys.updater._data[ATTR_IMAGE] = updater_images  # pylint: disable=protected-access
+    coresys.homeassistant.set_image("ghcr.io/example/qemux86-64-homeassistant")
+    coresys.homeassistant.version = AwesomeVersion("2024.4.0")
+    container.show.return_value["Config"] = {"Labels": {"io.hass.version": "2024.4.0"}}
+
+    with patch.object(DockerAPI, "pull_image") as pull_image:
+        await coresys.homeassistant.core.load()
+
+    pull_image.assert_not_called()
+    container.delete.assert_not_called()
+    coresys.docker.images.delete.assert_not_called()
+    assert coresys.homeassistant.image == "ghcr.io/example/qemux86-64-homeassistant"
+
+
+@pytest.fixture(name="new_fork_image")
+def fixture_new_fork_image(
+    coresys: CoreSys, container: DockerContainer, monkeypatch: pytest.MonkeyPatch
+) -> DockerContainer:
+    """Set up a custom version file that moved Core to another image."""
+    monkeypatch.setenv("SUPERVISOR_VERSION_URL", "https://example.org/{channel}.json")
+    coresys.init_update_sources()
+    coresys.updater._data[ATTR_IMAGE] = {  # pylint: disable=protected-access
+        ATTR_HOMEASSISTANT: "ghcr.io/moved/{machine}-homeassistant"
+    }
+    coresys.homeassistant.set_image("ghcr.io/example/qemux86-64-homeassistant")
+    coresys.homeassistant.version = AwesomeVersion("2024.4.0")
+    container.show.return_value["Config"] = {"Labels": {"io.hass.version": "2024.4.0"}}
+    return container
+
+
+async def test_core_load_version_url_pulls_new_image_first(
+    coresys: CoreSys, new_fork_image: DockerContainer
+) -> None:
+    """Test the image from a custom version file is pulled before the old is removed."""
+    calls: list[str] = []
+    new_fork_image.delete.side_effect = lambda **_: calls.append("delete_container")
+    coresys.docker.images.delete.side_effect = lambda image, **_: calls.append(image)
+
+    async def pull_image(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        calls.append("pull")
+        return {"Id": "abc123", "Config": {"Labels": {"io.hass.version": "2024.4.0"}}}
+
+    with patch.object(DockerAPI, "pull_image", side_effect=pull_image):
+        await coresys.homeassistant.core.load()
+
+    assert calls == [
+        "pull",
+        "delete_container",
+        "ghcr.io/example/qemux86-64-homeassistant:latest",
+        "ghcr.io/example/qemux86-64-homeassistant:2024.4.0",
+    ]
+    assert coresys.homeassistant.image == "ghcr.io/moved/qemux86-64-homeassistant"
+
+
+async def test_core_load_version_url_same_image_other_name(
+    coresys: CoreSys, new_fork_image: DockerContainer
+) -> None:
+    """Test a new name for the same image is recorded without pulling or removing."""
+    coresys.updater._data[ATTR_IMAGE] = {  # pylint: disable=protected-access
+        ATTR_HOMEASSISTANT: "docker.io/example/{machine}-homeassistant"
+    }
+    coresys.homeassistant.set_image("example/qemux86-64-homeassistant")
+
+    with patch.object(DockerAPI, "pull_image") as pull_image:
+        await coresys.homeassistant.core.load()
+
+    pull_image.assert_not_called()
+    new_fork_image.delete.assert_not_called()
+    coresys.docker.images.delete.assert_not_called()
+    assert coresys.homeassistant.image == "docker.io/example/qemux86-64-homeassistant"
+
+
+async def test_core_load_version_url_pull_error_keeps_image(
+    coresys: CoreSys, new_fork_image: DockerContainer
+) -> None:
+    """Test the current image is kept if the image from a custom version file fails."""
+    with (
+        patch.object(
+            DockerAPI,
+            "pull_image",
+            side_effect=aiodocker.DockerError(
+                HTTPStatus.NOT_FOUND, {"message": "manifest unknown"}
+            ),
+        ),
+        patch.object(HomeAssistantCore, "install_landingpage") as install_landingpage,
+    ):
+        await coresys.homeassistant.core.load()
+
+    new_fork_image.delete.assert_not_called()
+    coresys.docker.images.delete.assert_not_called()
+    install_landingpage.assert_not_called()
+    assert coresys.homeassistant.image == "ghcr.io/example/qemux86-64-homeassistant"
+    assert coresys.homeassistant.version == AwesomeVersion("2024.4.0")
+
+
+async def test_core_load_version_url_stop_error_keeps_image(
+    coresys: CoreSys, new_fork_image: DockerContainer
+) -> None:
+    """Test the current image is kept if the old Core container can't be stopped."""
+    with (
+        patch.object(
+            DockerAPI,
+            "pull_image",
+            return_value={
+                "Id": "abc123",
+                "Config": {"Labels": {"io.hass.version": "2024.4.0"}},
+            },
+        ),
+        patch.object(DockerHomeAssistant, "stop", side_effect=DockerError),
+    ):
+        await coresys.homeassistant.core.load()
+
+    coresys.docker.images.delete.assert_not_called()
+    assert coresys.homeassistant.image == "ghcr.io/example/qemux86-64-homeassistant"
+
+
+async def test_install_landingpage_version_url_waits_for_image(
+    coresys: CoreSys, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """Test landingpage install waits for the image of a custom version file."""
+    monkeypatch.setenv("SUPERVISOR_VERSION_URL", "https://example.org/{channel}.json")
+    coresys.init_update_sources()
+    coresys.updater._data[ATTR_IMAGE] = {}  # pylint: disable=protected-access
+
+    async def fetch_on_second_reload() -> None:
+        if reload.await_count == 2:
+            coresys.updater._data[ATTR_IMAGE] = {  # pylint: disable=protected-access
+                ATTR_HOMEASSISTANT: "ghcr.io/example/{machine}-homeassistant"
+            }
+
+    with (
+        patch.object(DockerHomeAssistant, "attach", side_effect=DockerError),
+        patch.object(DockerHomeAssistant, "install") as install,
+        patch.object(Updater, "reload", side_effect=fetch_on_second_reload) as reload,
+        patch("supervisor.homeassistant.core.asyncio.sleep") as sleep,
+    ):
+        await coresys.homeassistant.core.install_landingpage()
+
+    assert reload.await_count == 2
+    sleep.assert_awaited_once_with(30)
+    install.assert_called_once_with(
+        LANDINGPAGE, image="ghcr.io/example/qemux86-64-homeassistant"
+    )
+    assert "Home Assistant image unknown until the version file is fetched" in (
+        caplog.text
+    )
+    assert coresys.homeassistant.image == "ghcr.io/example/qemux86-64-homeassistant"
 
 
 async def test_install_landingpage_uses_overridden_image(coresys: CoreSys):

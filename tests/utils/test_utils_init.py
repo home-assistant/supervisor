@@ -4,7 +4,13 @@ import os
 from pathlib import Path
 import tempfile
 
-from supervisor.utils import directory_missing_or_empty, get_latest_mtime
+import pytest
+
+from supervisor.utils import (
+    directory_missing_or_empty,
+    get_latest_mtime,
+    has_only_field,
+)
 
 
 def test_get_latest_mtime_with_files():
@@ -112,3 +118,24 @@ def test_directory_missing_or_empty():
         subdir.rmdir()
         test_file.write_text("test content")
         assert directory_missing_or_empty(test_file) is True
+
+
+@pytest.mark.parametrize(
+    ("template", "expected"),
+    [
+        pytest.param("https://example.org/{channel}.json", True, id="field"),
+        pytest.param("https://example.org/stable.json", True, id="no_field"),
+        pytest.param("{channel}/{channel}", True, id="field_twice"),
+        pytest.param("{{channel}}", True, id="escaped"),
+        pytest.param("{branch}", False, id="other_field"),
+        pytest.param("{}", False, id="positional"),
+        pytest.param("{channel[4]}", False, id="index"),
+        pytest.param("{channel.upper}", False, id="attribute"),
+        pytest.param("{channel!r}", False, id="conversion"),
+        pytest.param("{channel:>10}", False, id="format_spec"),
+        pytest.param("{channel", False, id="unbalanced"),
+    ],
+)
+def test_has_only_field(template: str, expected: bool) -> None:
+    """Test checking a format string for a single replacement field."""
+    assert has_only_field(template, "channel") is expected
