@@ -2306,6 +2306,17 @@ class BackupMountDownError(BackupError, APIError):
         super().__init__(None, logger)
 
 
+class BackupFreezeNotInitiatedByAPIError(BackupError, APIError):
+    """Raise if thaw is requested for a freeze not initiated by the freeze API."""
+
+    error_key = "backup_freeze_not_initiated_by_api_error"
+    message_template = "Freeze was not initiated by freeze API, cannot thaw this way"
+
+    def __init__(self, logger: Callable[..., None] | None = None) -> None:
+        """Raise & log."""
+        super().__init__(None, logger)
+
+
 class BackupDataDiskBadMessageError(BackupError):
     """Raise if bad message error received from data disk during backup."""
 
