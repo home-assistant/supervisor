@@ -639,7 +639,7 @@ class APIHost(CoreSysAttributes):
             pass
         else:
             images: dict[str, Any] = {
-                "id": "docker_images",
+                "id": "container_images",
                 "label": "Docker images",
                 "used_bytes": docker_usage.images_size,
             }
@@ -648,12 +648,12 @@ class APIHost(CoreSysAttributes):
             children += [
                 images,
                 {
-                    "id": "docker_containers",
+                    "id": "containers",
                     "label": "Docker containers",
                     "used_bytes": docker_usage.containers_size,
                 },
                 {
-                    "id": "docker_build_cache",
+                    "id": "build_cache",
                     "label": "Docker build cache",
                     "used_bytes": docker_usage.build_cache_size,
                 },
