@@ -39,6 +39,7 @@ from .utils import api_process, api_validate
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
+# pylint: disable=no-value-for-parameter
 SCHEMA_RELOAD_UPDATES = vol.Schema(
     {vol.Optional(ATTR_AUTO_UPDATE_SUPERVISOR, default=True): vol.Boolean()}
 )
