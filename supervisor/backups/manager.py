@@ -1026,10 +1026,9 @@ class BackupManager(FileConfiguration, JobGroup):
         self._change_stage(BackupJobStage.HOME_ASSISTANT)
         await self.sys_homeassistant.begin_backup()
 
-        # Run all pre-backup tasks for apps
+        # Run all pre-backup tasks for apps. Wait for all of them even if one
+        # fails, so none is still in progress when thaw gets the job group
         self._change_stage(BackupJobStage.APPS)
-        # Wait for all apps even if one fails. A thaw must not start while an
-        # app is still stopping, it would not be started again
         results = await asyncio.gather(
             *[app.begin_backup() for app in running_apps], return_exceptions=True
         )
@@ -1041,6 +1040,8 @@ class BackupManager(FileConfiguration, JobGroup):
         name=JOB_THAW_ALL,
         conditions=[JobCondition.FROZEN],
         on_condition=BackupJobError,
+        # Started by freeze_all, queues until the freeze has finished
+        concurrency=JobConcurrency.GROUP_QUEUE,
     )
     async def _thaw_all(
         self, running_apps: list[App], timeout: float = DEFAULT_FREEZE_TIMEOUT
@@ -1079,36 +1080,15 @@ class BackupManager(FileConfiguration, JobGroup):
         conditions=[JobCondition.FROZEN],
         on_condition=BackupJobError,
         internal=True,
-        concurrency=JobConcurrency.GROUP_QUEUE,
     )
-    async def _signal_thaw(self) -> None:
+    async def thaw_all(self) -> None:
         """Signal thaw task to begin unfreezing the system.
 
-        Queues behind a freeze which is still in progress, so that everything
-        the freeze started has finished before it gets undone.
+        Not limited by the job group, the thaw task holds it. A backup or
+        restore has no thaw task and is rejected.
         """
         if not self._thaw_task:
             raise BackupFreezeNotInitiatedByAPIError
 
         self._thaw_event.set()
         await self._thaw_task
-
-    async def thaw_all(self) -> None:
-        """Begin unfreezing the system after a freeze initiated by freeze_all.
-
-        A thaw requested while the freeze is still in progress waits for the
-        freeze to finish first.
-        """
-        # A backup or restore puts the system in freeze state and holds the
-        # job group as well. Fail right away rather than queue behind it.
-        freeze_all_running = (
-            self.active_job is not None and self.active_job.name == JOB_FREEZE_ALL
-        )
-        if (
-            self.sys_core.state == CoreState.FREEZE
-            and not freeze_all_running
-            and not self._thaw_task
-        ):
-            raise BackupFreezeNotInitiatedByAPIError
-
-        await self._signal_thaw()

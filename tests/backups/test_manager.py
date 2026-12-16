@@ -1895,7 +1895,9 @@ async def test_freeze_thaw(
         container.exec.assert_called_once_with("pre_backup")
         assert coresys.core.state == CoreState.FREEZE
 
-        await asyncio.sleep(0)
+        # Thaw job starts once the freeze job released the job group
+        for _ in range(3):
+            await asyncio.sleep(0)
         messages = [
             call.args[0]
             for call in ha_ws_client.async_send_command.call_args_list
@@ -1915,14 +1917,14 @@ async def test_freeze_thaw(
                 action="freeze_all", reference=None, stage="apps"
             ),
             _make_backup_message_for_assert(
-                action="thaw_all", reference=None, stage=None
-            ),
-            _make_backup_message_for_assert(
                 action="freeze_all",
                 reference=None,
                 stage="apps",
                 done=True,
                 progress=100,
+            ),
+            _make_backup_message_for_assert(
+                action="thaw_all", reference=None, stage=None
             ),
         ]
 
@@ -2034,6 +2036,45 @@ async def test_thaw_during_freeze_waits_for_freeze(
         await thaw_task
 
     assert calls == ["begin_backup started", "begin_backup done", "end_backup"]
+    assert coresys.core.state == CoreState.RUNNING
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data", "path_extern")
+async def test_thaw_timeout_during_freeze_waits_for_freeze(
+    coresys: CoreSys, ha_ws_client: AsyncMock
+):
+    """Test the thaw timeout does not undo a freeze still in progress."""
+    await coresys.core.set_state(CoreState.RUNNING)
+    coresys.hardware.disk.get_disk_free_space = lambda x: 5000
+    ha_ws_client.ha_version = AwesomeVersion("2022.1.0")
+
+    begin_backup_started = asyncio.Event()
+    finish_begin_backup = asyncio.Event()
+    calls: list[str] = []
+
+    async def mock_begin_backup(*_) -> None:
+        begin_backup_started.set()
+        await finish_begin_backup.wait()
+        calls.append("begin_backup done")
+
+    async def mock_end_backup(*_) -> None:
+        calls.append("end_backup")
+
+    with (
+        patch.object(HomeAssistant, "begin_backup", new=mock_begin_backup),
+        patch.object(HomeAssistant, "end_backup", new=mock_end_backup),
+    ):
+        freeze_task = asyncio.create_task(coresys.backups.freeze_all(timeout=0.01))
+        await begin_backup_started.wait()
+        await asyncio.sleep(0.05)
+        assert not calls
+        assert coresys.core.state == CoreState.FREEZE
+
+        finish_begin_backup.set()
+        await freeze_task
+        await asyncio.sleep(0.05)
+
+    assert calls == ["begin_backup done", "end_backup"]
     assert coresys.core.state == CoreState.RUNNING
 
 
