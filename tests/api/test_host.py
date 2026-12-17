@@ -2226,6 +2226,53 @@ async def test_disk_usage_api_system_breakdown_docker_hub_prefix(
     ]
 
 
+@pytest.mark.usefixtures("os_available")
+@pytest.mark.parametrize(
+    ("status", "body", "journal", "other"),
+    [
+        pytest.param(
+            200,
+            b'{ "machine_id" : "abc", "usage" : "4000", "cutoff_from_realtime" : "1" }\n',
+            [{"id": "journal", "label": "Journal", "used_bytes": 4000}],
+            42500,
+            id="usage",
+        ),
+        pytest.param(
+            500, b"Failed to determine disk usage", [], 46500, id="error-status"
+        ),
+        pytest.param(200, b"{}", [], 46500, id="no-usage"),
+    ],
+)
+async def test_disk_usage_api_system_breakdown_journal(
+    journald_gateway: MagicMock,
+    api_client: TestClient,
+    coresys: CoreSys,
+    build_cache_query: AsyncMock,
+    status: int,
+    body: bytes,
+    journal: list[dict[str, Any]],
+    other: int,
+):
+    """Test the journal is only listed when its disk usage can be read."""
+    build_cache_query.side_effect = aiodocker.DockerError(500, {"message": "boom"})
+    journald_gateway.status = status
+    journald_gateway.content.feed_data(body)
+    journald_gateway.content.feed_eof()
+
+    with _system_disk_usage_mocks(coresys):
+        resp = await api_client.get("/host/disks/default/usage?max_depth=2")
+
+    assert resp.status == 200
+    assert (await resp.json())["data"]["children"][0]["children"] == [
+        {"id": "swap", "label": "Swap", "used_bytes": 2000},
+        *journal,
+        {"id": "reserved", "label": "Reserved", "used_bytes": 1500},
+        {"id": "other", "label": "Other", "used_bytes": other},
+    ]
+    journald_gateway.get.assert_called_once()
+    assert journald_gateway.get.call_args.args == ("/machine",)
+
+
 @pytest.mark.parametrize(
     ("query", "has_children"),
     [

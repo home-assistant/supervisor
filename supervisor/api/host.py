@@ -54,6 +54,7 @@ from ..exceptions import (
     DBusObjectError,
     DockerError,
     HostContainerLogEpochError,
+    HostError,
     HostJournalGatewaydRequestError,
     HostLogError,
     MountInvalidError,
@@ -659,7 +660,7 @@ class APIHost(CoreSysAttributes):
                 },
             ]
 
-        # Only HAOS guarantees the swap file is on the data disk
+        # Only HAOS guarantees the swap file and the journal are on the data disk
         if self.sys_os.available:
             children.append(
                 {
@@ -670,6 +671,19 @@ class APIHost(CoreSysAttributes):
                     ),
                 }
             )
+            if self.sys_host.logs.available:
+                try:
+                    journal_usage = await self.sys_host.logs.get_disk_usage()
+                except HostError:
+                    pass
+                else:
+                    children.append(
+                        {
+                            "id": "journal",
+                            "label": "Journal",
+                            "used_bytes": journal_usage,
+                        }
+                    )
 
         children.append(
             {
