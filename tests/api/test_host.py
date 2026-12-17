@@ -2186,6 +2186,47 @@ async def test_disk_usage_api_system_breakdown(
 
 
 @pytest.mark.parametrize(
+    ("configured", "listed"),
+    [
+        pytest.param("docker.io/org/example", "org/example", id="docker-hub"),
+        pytest.param("docker.io/library/example", "example", id="docker-hub-official"),
+        pytest.param("index.docker.io/org/example", "org/example", id="legacy-domain"),
+    ],
+)
+async def test_disk_usage_api_system_breakdown_docker_hub_prefix(
+    api_client: TestClient,
+    coresys: CoreSys,
+    install_app_example: App,
+    build_cache_query: AsyncMock,
+    configured: str,
+    listed: str,
+):
+    """Test a stopped app with an explicit Docker Hub prefix is not unused."""
+    build_cache_query.return_value = {
+        "ImageUsage": {
+            "TotalSize": 500,
+            "Items": [_image([f"{listed}:{install_app_example.version}"], 500, 0, 0)],
+        }
+    }
+
+    with (
+        _system_disk_usage_mocks(coresys),
+        patch.object(App, "image", new=PropertyMock(return_value=configured)),
+    ):
+        resp = await api_client.get("/host/disks/default/usage?max_depth=3")
+
+    assert resp.status == 200
+    system = (await resp.json())["data"]["children"][0]
+    assert system["children"][0]["children"] == [
+        {"id": "core_images", "label": "Home Assistant images", "used_bytes": 0},
+        {"id": "app_images", "label": "App images", "used_bytes": 500},
+        {"id": "other_images", "label": "Other images", "used_bytes": 0},
+        {"id": "unused_images", "label": "Unused images", "used_bytes": 0},
+        {"id": "shared_layers", "label": "Shared layers", "used_bytes": 0},
+    ]
+
+
+@pytest.mark.parametrize(
     ("query", "has_children"),
     [
         pytest.param("", False, id="depth-default"),

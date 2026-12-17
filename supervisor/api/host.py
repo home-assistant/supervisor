@@ -47,7 +47,7 @@ from ..dbus.udisks2.block import UDisks2Block
 from ..dbus.udisks2.drive import UDisks2Drive
 from ..docker.const import ADDON_BUILDER_IMAGE
 from ..docker.manager import DockerDiskUsage
-from ..docker.utils import split_image_tag
+from ..docker.utils import familiar_image_name, split_image_tag
 from ..exceptions import (
     APIDBMigrationInProgress,
     APIError,
@@ -714,16 +714,20 @@ class APIHost(CoreSysAttributes):
         app_versions: list[tuple[str | None, Any]] = [
             (app.image, app.version) for app in self.sys_apps.installed
         ]
-        core_images = {image for image, _ in core_versions if image}
+        core_images = {
+            familiar_image_name(image) for image, _ in core_versions if image
+        }
         # Not in core_images: users run other docker:* images, e.g. docker:dind
         core_current = {
-            f"{image}:{version}"
+            familiar_image_name(f"{image}:{version}")
             for image, version in core_versions
             if image and version
         } | {f"{ADDON_BUILDER_IMAGE}:{self.sys_docker.info.builder_version_tag}"}
-        app_images = {image for image, _ in app_versions if image}
+        app_images = {familiar_image_name(image) for image, _ in app_versions if image}
         app_current = {
-            f"{image}:{version}" for image, version in app_versions if image and version
+            familiar_image_name(f"{image}:{version}")
+            for image, version in app_versions
+            if image and version
         }
 
         labels = {
@@ -734,7 +738,7 @@ class APIHost(CoreSysAttributes):
         }
         sizes = dict.fromkeys(labels, 0)
         for image in usage.images:
-            tags = set(image.repo_tags)
+            tags = {familiar_image_name(tag) for tag in image.repo_tags}
             repositories = {split_image_tag(tag)[0] for tag in tags}
             # Containers is -1 when Docker did not count them; assume in use
             in_use = image.containers != 0

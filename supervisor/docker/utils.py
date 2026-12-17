@@ -102,6 +102,27 @@ def get_registry_from_image(image_ref: str) -> str | None:
     return split_docker_domain(image_ref)[0]
 
 
+def familiar_image_name(image_ref: str) -> str:
+    """Return a Docker image reference without the Docker Hub defaults.
+
+    This is the form Docker itself lists images in. Port of familiarizeName()
+    from Docker's reference implementation:
+    https://github.com/distribution/reference/blob/main/normalize.go
+
+    Examples:
+        familiar_image_name("docker.io/library/nginx:1") -> "nginx:1"
+        familiar_image_name("docker.io/org/app:v1")      -> "org/app:v1"
+        familiar_image_name("library/nginx")             -> "nginx"
+        familiar_image_name("ghcr.io/org/app:v1")        -> "ghcr.io/org/app:v1"
+
+    """
+    domain, remainder = split_docker_domain(image_ref)
+    if domain not in (None, DOCKER_HUB):
+        return image_ref
+    official = remainder.removeprefix("library/")
+    return remainder if "/" in official else official
+
+
 def split_image_tag(image_ref: str) -> tuple[str, str | None]:
     """Split a Docker image reference into image name and tag.
 
