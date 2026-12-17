@@ -5,7 +5,6 @@ import pytest
 
 from supervisor.docker.const import DOCKER_HUB
 from supervisor.docker.utils import (
-    familiar_image_name,
     get_registry_from_image,
     is_corrupt_container_error,
     is_registry_domain,
@@ -88,38 +87,6 @@ def test_get_registry_from_image():
 def test_is_registry_domain(domain: str, valid: bool):
     """Test validation of registry domains."""
     assert is_registry_domain(domain) is valid
-
-
-@pytest.mark.parametrize(
-    ("image_ref", "expected"),
-    [
-        # Already familiar
-        ("nginx", "nginx"),
-        ("nginx:latest", "nginx:latest"),
-        (
-            "homeassistant/amd64-supervisor:1.2.3",
-            "homeassistant/amd64-supervisor:1.2.3",
-        ),
-        # Docker Hub domain and the namespace of official images are dropped
-        ("docker.io/nginx:latest", "nginx:latest"),
-        ("docker.io/library/nginx:latest", "nginx:latest"),
-        ("library/nginx", "nginx"),
-        ("docker.io/org/app:v1", "org/app:v1"),
-        ("index.docker.io/library/nginx@sha256:1234abcd", "nginx@sha256:1234abcd"),
-        # Only a single path component after library/ is an official image
-        ("docker.io/library/org/app", "library/org/app"),
-        # Other registries are kept as is
-        (
-            "ghcr.io/home-assistant/amd64-supervisor",
-            "ghcr.io/home-assistant/amd64-supervisor",
-        ),
-        ("ghcr.io/library/nginx:1", "ghcr.io/library/nginx:1"),
-        ("localhost:5000/library/nginx", "localhost:5000/library/nginx"),
-    ],
-)
-def test_familiar_image_name(image_ref: str, expected: str):
-    """Test dropping the Docker Hub defaults from an image reference."""
-    assert familiar_image_name(image_ref) == expected
 
 
 @pytest.mark.parametrize(

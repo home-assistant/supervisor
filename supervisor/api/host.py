@@ -47,7 +47,7 @@ from ..dbus.udisks2.block import UDisks2Block
 from ..dbus.udisks2.drive import UDisks2Drive
 from ..docker.const import ADDON_BUILDER_IMAGE
 from ..docker.manager import DockerDiskUsage
-from ..docker.utils import familiar_image_name, split_image_tag
+from ..docker.utils import normalize_image_name, split_image_tag
 from ..exceptions import (
     APIDBMigrationInProgress,
     APIError,
@@ -728,18 +728,24 @@ class APIHost(CoreSysAttributes):
         app_versions: list[tuple[str | None, Any]] = [
             (app.image, app.version) for app in self.sys_apps.installed
         ]
+        # Normalized: Docker lists images without the Docker Hub defaults
         core_images = {
-            familiar_image_name(image) for image, _ in core_versions if image
+            normalize_image_name(image) for image, _ in core_versions if image
         }
         # Not in core_images: users run other docker:* images, e.g. docker:dind
         core_current = {
-            familiar_image_name(f"{image}:{version}")
+            (normalize_image_name(image), str(version))
             for image, version in core_versions
             if image and version
-        } | {f"{ADDON_BUILDER_IMAGE}:{self.sys_docker.info.builder_version_tag}"}
-        app_images = {familiar_image_name(image) for image, _ in app_versions if image}
+        } | {
+            (
+                normalize_image_name(ADDON_BUILDER_IMAGE),
+                self.sys_docker.info.builder_version_tag,
+            )
+        }
+        app_images = {normalize_image_name(image) for image, _ in app_versions if image}
         app_current = {
-            familiar_image_name(f"{image}:{version}")
+            (normalize_image_name(image), str(version))
             for image, version in app_versions
             if image and version
         }
@@ -752,8 +758,11 @@ class APIHost(CoreSysAttributes):
         }
         sizes = dict.fromkeys(labels, 0)
         for image in usage.images:
-            tags = {familiar_image_name(tag) for tag in image.repo_tags}
-            repositories = {split_image_tag(tag)[0] for tag in tags}
+            tags = {
+                (normalize_image_name(tag), split_image_tag(tag)[1])
+                for tag in image.repo_tags
+            }
+            repositories = {repository for repository, _ in tags}
             # Containers is -1 when Docker did not count them; assume in use
             in_use = image.containers != 0
             if tags & core_current or (in_use and repositories & core_images):
