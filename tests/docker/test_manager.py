@@ -1439,7 +1439,7 @@ async def test_disk_usage(
         ],
         images_size=1500,
         containers_size=10,
-        build_cache_size=40,
+        build_cache_size=100,
     )
 
 

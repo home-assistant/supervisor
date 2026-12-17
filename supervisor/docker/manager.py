@@ -150,10 +150,9 @@ class DockerDiskUsage:
             containers_size=sum(
                 record.get("SizeRw") or 0 for record in container_records
             ),
+            # Approximation: shared records may also be part of an image
             build_cache_size=sum(
-                record.get("Size") or 0
-                for record in _build_cache_records(data)
-                if not record.get("Shared")
+                record.get("Size") or 0 for record in _build_cache_records(data)
             ),
         )
 

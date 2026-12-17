@@ -2172,11 +2172,11 @@ async def test_disk_usage_api_system_breakdown(
             {
                 "id": "build_cache",
                 "label": "Docker build cache",
-                "used_bytes": 40,
+                "used_bytes": 100,
             },
             {"id": "swap", "label": "Swap", "used_bytes": 2000},
             {"id": "reserved", "label": "Reserved", "used_bytes": 1500},
-            {"id": "other", "label": "Other", "used_bytes": 43030},
+            {"id": "other", "label": "Other", "used_bytes": 42970},
         ],
     }
     build_cache_query.assert_called_once_with(
