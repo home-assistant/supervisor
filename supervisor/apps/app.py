@@ -336,18 +336,18 @@ class App(AppModel):
             ):
                 self.sys_resolution.dismiss_issue(access_issue)
 
-        if self.sys_config.feature_flags.get(
+        self.publish_status()
+        # Core versions predating the v2 API do not know STOPPING
+        if raw_state != old_raw_state and not self.sys_config.feature_flags.get(
             FeatureFlag.SUPERVISOR_WEBSOCKET_V2_API, False
         ):
-            self.publish_status()
-        # Core versions predating the v2 API do not know STOPPING
-        elif raw_state != old_raw_state:
             self.sys_homeassistant.websocket.supervisor_event_custom(
                 WSEvent.APP,
                 {
                     ATTR_SLUG: self.slug,
                     ATTR_STATE: raw_state,
                 },
+                core_only=True,
             )
 
     @contextmanager
@@ -406,15 +406,26 @@ class App(AppModel):
         }
 
     def publish_status(self) -> None:
-        """Send the app's status to Home Assistant if it changed since last sent."""
-        if not self.sys_config.feature_flags.get(
+        """Publish the app's status if it changed since last published.
+
+        It goes to the event stream of the v2 API, and to Home Assistant with
+        the v2 websocket API enabled.
+        """
+        feature_flags = self.sys_config.feature_flags
+        websocket_v2_api = feature_flags.get(
             FeatureFlag.SUPERVISOR_WEBSOCKET_V2_API, False
+        )
+        if not websocket_v2_api and not feature_flags.get(
+            FeatureFlag.SUPERVISOR_V2_API, False
         ):
             return
         if (status := self.status) == self._published_status:
             return
         self._published_status = status
-        self.sys_homeassistant.websocket.supervisor_event_custom(WSEvent.APP, status)
+        websocket = self.sys_homeassistant.websocket
+        websocket.publish_event(WSEvent.APP, status)
+        if websocket_v2_api:
+            websocket.supervisor_event_custom(WSEvent.APP, status, core_only=True)
 
     def _parent_job(self, job: SupervisorJob) -> SupervisorJob | None:
         """Return the parent of a job if it has one."""

@@ -16,7 +16,7 @@ from attrs import Attribute, define, field
 from attrs.setters import convert as attr_convert, frozen, validate as attr_validate
 from attrs.validators import ge, gt, le, lt
 
-from ..const import BusEvent, FeatureFlag
+from ..const import ATTR_DATA, BusEvent, FeatureFlag
 from ..coresys import CoreSys, CoreSysAttributes
 from ..exceptions import HassioError, JobNotFound, JobStartException
 from ..homeassistant.const import WSEvent
@@ -355,14 +355,16 @@ class JobManager(FileConfiguration, CoreSysAttributes):
         if attribute.name == "done" and value is True:
             self._job_change_listeners.pop(job.uuid, None)
 
-        if not self.sys_config.feature_flags.get(
-            FeatureFlag.SUPERVISOR_WEBSOCKET_V2_API, False
-        ):
-            job_data = process_job_dict_for_legacy_compatibility(job_data)
-
         # Notify Home Assistant of change if its not internal
         if not job.internal:
-            self.sys_homeassistant.websocket.supervisor_event(WSEvent.JOB, job_data)
+            websocket = self.sys_homeassistant.websocket
+            websocket.publish_event(WSEvent.JOB, {ATTR_DATA: job_data})
+            core_job_data = job_data
+            if not self.sys_config.feature_flags.get(
+                FeatureFlag.SUPERVISOR_WEBSOCKET_V2_API, False
+            ):
+                core_job_data = process_job_dict_for_legacy_compatibility(job_data)
+            websocket.supervisor_event(WSEvent.JOB, core_job_data, core_only=True)
 
         # If we have any parent job syncs, sync progress to them
         for sync in job.parent_job_syncs:
