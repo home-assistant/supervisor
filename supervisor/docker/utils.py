@@ -123,6 +123,27 @@ def familiar_image_name(image_ref: str) -> str:
     return remainder if "/" in official else official
 
 
+def normalize_image_name(image_ref: str) -> str:
+    """Return the fully qualified repository of an image reference, without tag.
+
+    Port of the name part of ParseNormalizedNamed() from Docker's reference
+    implementation:
+    https://github.com/distribution/reference/blob/main/normalize.go
+
+    Examples:
+        normalize_image_name("nginx")                 -> "docker.io/library/nginx"
+        normalize_image_name("example/core:1.0")      -> "docker.io/example/core"
+        normalize_image_name("index.docker.io/a/b")   -> "docker.io/a/b"
+        normalize_image_name("ghcr.io/org/app:v1")    -> "ghcr.io/org/app"
+
+    """
+    domain, remainder = split_docker_domain(split_image_tag(image_ref)[0])
+    domain = domain or DOCKER_HUB
+    if domain == DOCKER_HUB and "/" not in remainder:
+        remainder = f"library/{remainder}"
+    return f"{domain}/{remainder}"
+
+
 def split_image_tag(image_ref: str) -> tuple[str, str | None]:
     """Split a Docker image reference into image name and tag.
 

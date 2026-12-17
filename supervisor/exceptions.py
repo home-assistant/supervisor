@@ -389,6 +389,10 @@ class HassOSUpdateError(HassOSError):
     """Error on update of a HassOS."""
 
 
+class HassOSReleaseError(HassOSUpdateError):
+    """Error getting an OS release from GitHub."""
+
+
 class HassOSUpdateAlreadyInstalledError(HassOSUpdateError, APIError):
     """Raise when the requested OS version is already installed."""
 
@@ -2299,6 +2303,17 @@ class BackupMountDownError(BackupError, APIError):
     ) -> None:
         """Initialize exception."""
         self.extra_fields = {"mount": mount}
+        super().__init__(None, logger)
+
+
+class BackupFreezeNotInitiatedByAPIError(BackupError, APIError):
+    """Raise if thaw is requested for a freeze not initiated by the freeze API."""
+
+    error_key = "backup_freeze_not_initiated_by_api_error"
+    message_template = "Freeze was not initiated by freeze API, cannot thaw this way"
+
+    def __init__(self, logger: Callable[..., None] | None = None) -> None:
+        """Raise & log."""
         super().__init__(None, logger)
 
 

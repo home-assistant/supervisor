@@ -20,6 +20,7 @@ from ..exceptions import (
     BackupError,
     BackupFileExistError,
     BackupFileNotFoundError,
+    BackupFreezeNotInitiatedByAPIError,
     BackupInvalidError,
     BackupJobError,
     BackupMountDownError,
@@ -1025,14 +1026,22 @@ class BackupManager(FileConfiguration, JobGroup):
         self._change_stage(BackupJobStage.HOME_ASSISTANT)
         await self.sys_homeassistant.begin_backup()
 
-        # Run all pre-backup tasks for apps
+        # Run all pre-backup tasks for apps. Wait for all of them even if one
+        # fails, so none is still in progress when thaw gets the job group
         self._change_stage(BackupJobStage.APPS)
-        await asyncio.gather(*[app.begin_backup() for app in running_apps])
+        results = await asyncio.gather(
+            *[app.begin_backup() for app in running_apps], return_exceptions=True
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     @Job(
         name=JOB_THAW_ALL,
         conditions=[JobCondition.FROZEN],
         on_condition=BackupJobError,
+        # Started by freeze_all, queues until the freeze has finished
+        concurrency=JobConcurrency.GROUP_QUEUE,
     )
     async def _thaw_all(
         self, running_apps: list[App], timeout: float = DEFAULT_FREEZE_TIMEOUT
@@ -1049,36 +1058,42 @@ class BackupManager(FileConfiguration, JobGroup):
             self._change_stage(BackupJobStage.HOME_ASSISTANT)
             await self.sys_homeassistant.end_backup()
 
+            # Wait for all apps even if one fails, so none is still in progress
+            # when the job group is released
             self._change_stage(BackupJobStage.APPS)
-            app_start_tasks: list[asyncio.Task] = [
-                task
-                for task in await asyncio.gather(
-                    *[app.end_backup() for app in running_apps]
-                )
-                if task
-            ]
+            results = await asyncio.gather(
+                *[app.end_backup() for app in running_apps], return_exceptions=True
+            )
         finally:
             await self.sys_core.set_state(CoreState.RUNNING)
             self._thaw_event.clear()
             self._thaw_task = None
 
+        app_start_tasks = [
+            result for result in results if isinstance(result, asyncio.Task)
+        ]
         if app_start_tasks:
             self._change_stage(BackupJobStage.AWAIT_APP_RESTARTS)
             await asyncio.gather(*app_start_tasks, return_exceptions=True)
+
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     @Job(
         name="backup_manager_signal_thaw",
         conditions=[JobCondition.FROZEN],
         on_condition=BackupJobError,
         internal=True,
-        concurrency=JobConcurrency.GROUP_REJECT,
     )
     async def thaw_all(self) -> None:
-        """Signal thaw task to begin unfreezing the system."""
+        """Signal thaw task to begin unfreezing the system.
+
+        Not limited by the job group, the thaw task holds it. A backup or
+        restore has no thaw task and is rejected.
+        """
         if not self._thaw_task:
-            raise BackupError(
-                "Freeze was not initiated by freeze API, cannot thaw this way"
-            )
+            raise BackupFreezeNotInitiatedByAPIError
 
         self._thaw_event.set()
         await self._thaw_task

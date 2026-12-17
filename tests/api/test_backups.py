@@ -291,6 +291,23 @@ async def test_api_freeze_thaw(
     )
 
 
+async def test_api_thaw_freeze_not_initiated_by_api(
+    api_client: TestClient, coresys: CoreSys
+):
+    """Test thaw fails with a translatable error if freeze API was not used."""
+    await coresys.core.set_state(CoreState.FREEZE)
+
+    resp = await api_client.post("/backups/thaw")
+    assert resp.status == 400
+    body = await resp.json()
+    assert body["result"] == "error"
+    assert (
+        body["message"]
+        == "Freeze was not initiated by freeze API, cannot thaw this way"
+    )
+    assert body["error_key"] == "backup_freeze_not_initiated_by_api_error"
+
+
 @pytest.mark.parametrize(
     ("partial_backup", "exclude_db_setting"),
     [(False, True), (True, True), (False, False), (True, False)],

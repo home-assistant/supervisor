@@ -98,6 +98,7 @@ async def initialize_coresys() -> CoreSys:
 
     # Set Machine/Host ID
     await coresys.init_machine()
+    coresys.init_update_sources()
 
     # diagnostics
     if coresys.config.diagnostics:

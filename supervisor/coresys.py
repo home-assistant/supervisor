@@ -10,6 +10,7 @@ from datetime import UTC, datetime, tzinfo
 from functools import partial
 import logging
 import os
+import re
 import time
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Self, TypeVar
@@ -22,11 +23,14 @@ from .const import (
     ENV_HOMEASSISTANT_REPOSITORY,
     ENV_SUPERVISOR_DEV,
     ENV_SUPERVISOR_MACHINE,
+    ENV_SUPERVISOR_OS_UPDATE_REPO,
+    ENV_SUPERVISOR_VERSION_URL,
     MACHINE_ID,
     SERVER_SOFTWARE,
     VALID_API_STATES,
     WEBSESSION_MAX_HEADER_SIZE,
 )
+from .utils import has_only_field
 
 if TYPE_CHECKING:
     from .api import RestAPI
@@ -63,6 +67,9 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 BLOCK_LOG_INTERVAL = 5
 
+# GitHub owner names have no dots, and a repository can't be named . or ..
+RE_GITHUB_REPO = re.compile(r"[A-Za-z0-9-]+/(?!\.\.?$)[\w.-]+")
+
 
 class CoreSys:
     """Class that handle all shared data."""
@@ -72,6 +79,8 @@ class CoreSys:
         # Static attributes protected
         self._machine_id: str | None = None
         self._machine: str | None = None
+        self._version_url: str | None = None
+        self._os_update_repo: str | None = None
 
         # External objects
         self._loop = asyncio.get_running_loop()
@@ -176,6 +185,42 @@ class CoreSys:
                 "Missing SUPERVISOR_MACHINE environment variable. Fallback to deprecated extraction!"
             )
         _LOGGER.info("Setting up coresys for machine: %s", self.machine)
+
+    def init_update_sources(self) -> None:
+        """Read update source overrides from the environment."""
+        version_url = os.environ.get(ENV_SUPERVISOR_VERSION_URL) or None
+        os_update_repo = os.environ.get(ENV_SUPERVISOR_OS_UPDATE_REPO) or None
+
+        if version_url and os_update_repo:
+            _LOGGER.error(
+                "Both %s and %s are set, ignoring both",
+                ENV_SUPERVISOR_VERSION_URL,
+                ENV_SUPERVISOR_OS_UPDATE_REPO,
+            )
+            return
+
+        if os_update_repo and not RE_GITHUB_REPO.fullmatch(os_update_repo):
+            _LOGGER.error(
+                "Invalid %s '%s', expected 'owner/repo'",
+                ENV_SUPERVISOR_OS_UPDATE_REPO,
+                os_update_repo,
+            )
+            return
+
+        if version_url and not has_only_field(version_url, "channel"):
+            _LOGGER.error(
+                "Invalid %s '%s', only {channel} can be used",
+                ENV_SUPERVISOR_VERSION_URL,
+                version_url,
+            )
+            return
+
+        if version_url:
+            _LOGGER.warning("Using custom version URL: %s", version_url)
+        if os_update_repo:
+            _LOGGER.warning("Using custom OS update repository: %s", os_update_repo)
+        self._version_url = version_url
+        self._os_update_repo = os_update_repo
 
     @property
     def dev(self) -> bool:
@@ -594,6 +639,16 @@ class CoreSys:
         self._machine = value
 
     @property
+    def version_url(self) -> str | None:
+        """Return version file URL override, if set."""
+        return self._version_url
+
+    @property
+    def os_update_repo(self) -> str | None:
+        """Return GitHub repository for OS updates, if set."""
+        return self._os_update_repo
+
+    @property
     def machine_id(self) -> str | None:
         """Return machine-id type string."""
         return self._machine_id
@@ -756,6 +811,16 @@ class CoreSysAttributes:
     def sys_machine(self) -> str | None:
         """Return running machine type of the Supervisor system."""
         return self.coresys.machine
+
+    @property
+    def sys_version_url(self) -> str | None:
+        """Return version file URL override, if set."""
+        return self.coresys.version_url
+
+    @property
+    def sys_os_update_repo(self) -> str | None:
+        """Return GitHub repository for OS updates, if set."""
+        return self.coresys.os_update_repo
 
     @property
     def sys_machine_id(self) -> str | None:
