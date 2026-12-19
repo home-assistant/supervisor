@@ -1,5 +1,7 @@
 """Test host configuration interface."""
 
+from dataclasses import replace
+from ipaddress import IPv4Address, IPv4Interface, IPv6Interface
 from unittest.mock import Mock
 
 from dbus_fast import Variant
@@ -8,8 +10,14 @@ import pytest
 from supervisor.coresys import CoreSys
 from supervisor.dbus.const import DeviceType
 from supervisor.dbus.network.configuration import WirelessProperties
-from supervisor.host.configuration import Interface, VlanConfig, WifiConfig
-from supervisor.host.const import AuthMethod, InterfaceType, WifiMode
+from supervisor.host.configuration import (
+    Interface,
+    Ip6Setting,
+    IpSetting,
+    VlanConfig,
+    WifiConfig,
+)
+from supervisor.host.const import AuthMethod, InterfaceMethod, InterfaceType, WifiMode
 
 from tests.dbus_service_mocks.base import DBusServiceMock
 from tests.dbus_service_mocks.network_connection_settings import (
@@ -337,14 +345,22 @@ def test_map_nm_wifi_open_authentication():
     assert result.signal is None
 
 
-def test_map_nm_wifi_wep_authentication():
-    """Test _map_nm_wifi with WEP authentication."""
-    # Mock wireless interface with WEP authentication
+@pytest.mark.parametrize(
+    ("auth_alg", "expected"),
+    [
+        pytest.param(None, AuthMethod.WEP, id="no_auth_alg"),
+        pytest.param("open", AuthMethod.WEP, id="open_system"),
+        pytest.param("shared", AuthMethod.UNSUPPORTED, id="shared_key"),
+    ],
+)
+def test_map_nm_wifi_wep_authentication(auth_alg: str | None, expected: AuthMethod):
+    """Test _map_nm_wifi with WEP, which Supervisor writes as open system only."""
     mock_interface = Mock()
     mock_interface.type = DeviceType.WIRELESS
     mock_interface.settings = Mock()
     mock_interface.settings.wireless_security = Mock()
     mock_interface.settings.wireless_security.key_mgmt = "none"
+    mock_interface.settings.wireless_security.auth_alg = auth_alg
     mock_interface.settings.wireless_security.psk = None
     mock_interface.settings.wireless = WirelessProperties(
         ssid=b"WEPNetwork", assigned_mac=None, mode="infrastructure", powersave=None
@@ -356,7 +372,7 @@ def test_map_nm_wifi_wep_authentication():
 
     assert result is not None
     assert isinstance(result, WifiConfig)
-    assert result.auth == AuthMethod.WEP
+    assert result.auth == expected
     assert result.ssid == b"WEPNetwork"
     assert result.psk is None
 
@@ -575,3 +591,266 @@ def test_map_nm_wifi_no_wireless_mode():
 
     assert result is not None
     assert result.mode == WifiMode.INFRASTRUCTURE  # Default mode
+
+
+@pytest.mark.parametrize(
+    ("nm_method", "ipv6", "expected"),
+    [
+        pytest.param("auto", False, InterfaceMethod.AUTO, id="ipv4_auto"),
+        pytest.param("manual", False, InterfaceMethod.STATIC, id="ipv4_manual"),
+        pytest.param("disabled", False, InterfaceMethod.DISABLED, id="ipv4_disabled"),
+        pytest.param(None, False, InterfaceMethod.DISABLED, id="ipv4_missing"),
+        pytest.param(
+            "link-local", False, InterfaceMethod.UNSUPPORTED, id="ipv4_link_local"
+        ),
+        pytest.param("shared", False, InterfaceMethod.UNSUPPORTED, id="ipv4_shared"),
+        pytest.param("auto", True, InterfaceMethod.AUTO, id="ipv6_auto"),
+        pytest.param("manual", True, InterfaceMethod.STATIC, id="ipv6_manual"),
+        pytest.param(
+            "link-local", True, InterfaceMethod.DISABLED, id="ipv6_link_local"
+        ),
+        pytest.param("disabled", True, InterfaceMethod.UNSUPPORTED, id="ipv6_disabled"),
+        pytest.param("dhcp", True, InterfaceMethod.UNSUPPORTED, id="ipv6_dhcp"),
+        pytest.param("ignore", True, InterfaceMethod.UNSUPPORTED, id="ipv6_ignore"),
+        pytest.param("shared", True, InterfaceMethod.UNSUPPORTED, id="ipv6_shared"),
+    ],
+)
+def test_map_nm_method(nm_method: str | None, ipv6: bool, expected: InterfaceMethod):
+    """Test mapping NetworkManager IP methods per address family."""
+    assert Interface._map_nm_method(nm_method, ipv6=ipv6) == expected
+
+
+def _managed_test_interface(
+    *,
+    ipv4setting: IpSetting | None = None,
+    ipv6setting: Ip6Setting | None = None,
+    wifi: WifiConfig | None = None,
+) -> Interface:
+    """Return an interface with an auto config unless overridden."""
+    return Interface(
+        name="wlan0",
+        mac="AA:BB:CC:DD:EE:FF",
+        path="platform-ff3f0000.wifi",
+        enabled=True,
+        connected=True,
+        primary=False,
+        type=InterfaceType.WIRELESS,
+        ipv4=None,
+        ipv4setting=ipv4setting or IpSetting(InterfaceMethod.AUTO, [], None, None, []),
+        ipv6=None,
+        ipv6setting=ipv6setting or Ip6Setting(InterfaceMethod.AUTO, [], None, None, []),
+        wifi=wifi,
+        vlan=None,
+        mdns=None,
+        llmnr=None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("interface", "expected"),
+    [
+        pytest.param(_managed_test_interface(), True, id="auto"),
+        pytest.param(
+            _managed_test_interface(
+                ipv4setting=IpSetting(
+                    InterfaceMethod.STATIC,
+                    [IPv4Interface("192.168.2.148/24")],
+                    IPv4Address("192.168.2.1"),
+                    None,
+                    [],
+                )
+            ),
+            True,
+            id="static",
+        ),
+        pytest.param(
+            _managed_test_interface(
+                wifi=WifiConfig(
+                    WifiMode.INFRASTRUCTURE, b"Test", AuthMethod.WPA_PSK, None, None
+                )
+            ),
+            True,
+            id="wpa_psk",
+        ),
+        pytest.param(
+            _managed_test_interface(
+                ipv4setting=IpSetting(InterfaceMethod.UNSUPPORTED, [], None, None, [])
+            ),
+            False,
+            id="ipv4_unsupported_method",
+        ),
+        pytest.param(
+            _managed_test_interface(
+                ipv6setting=Ip6Setting(InterfaceMethod.UNSUPPORTED, [], None, None, [])
+            ),
+            False,
+            id="ipv6_unsupported_method",
+        ),
+        pytest.param(
+            _managed_test_interface(
+                wifi=WifiConfig(
+                    WifiMode.INFRASTRUCTURE, b"Test", AuthMethod.UNSUPPORTED, None, None
+                )
+            ),
+            False,
+            id="wifi_unsupported_auth",
+        ),
+        pytest.param(
+            _managed_test_interface(
+                ipv4setting=IpSetting(
+                    InterfaceMethod.AUTO,
+                    [IPv4Interface("10.0.0.5/24")],
+                    None,
+                    None,
+                    [],
+                )
+            ),
+            False,
+            id="ipv4_auto_with_address",
+        ),
+        pytest.param(
+            _managed_test_interface(
+                ipv4setting=IpSetting(
+                    InterfaceMethod.AUTO, [], IPv4Address("192.168.2.1"), None, []
+                )
+            ),
+            False,
+            id="ipv4_auto_with_gateway",
+        ),
+        pytest.param(
+            _managed_test_interface(
+                ipv6setting=Ip6Setting(
+                    InterfaceMethod.DISABLED,
+                    [IPv6Interface("fd00::5/64")],
+                    None,
+                    None,
+                    [],
+                )
+            ),
+            False,
+            id="ipv6_disabled_with_address",
+        ),
+        pytest.param(
+            replace(
+                _managed_test_interface(),
+                unsupported_settings=["802-11-wireless.powersave"],
+            ),
+            False,
+            id="unsupported_setting",
+        ),
+    ],
+)
+def test_supervisor_managed(interface: Interface, expected: bool):
+    """Test a profile is only Supervisor managed if it can be written back."""
+    assert interface.supervisor_managed is expected
+
+
+@pytest.mark.parametrize(
+    ("object_path", "interface_name", "section", "key", "value", "expected"),
+    [
+        pytest.param(
+            "/org/freedesktop/NetworkManager/Settings/1",
+            "eth0",
+            "802-3-ethernet",
+            "assigned-mac-address",
+            Variant("s", "preserve"),
+            [],
+            id="ethernet_mac_preserve",
+        ),
+        pytest.param(
+            "/org/freedesktop/NetworkManager/Settings/1",
+            "eth0",
+            "802-3-ethernet",
+            "assigned-mac-address",
+            Variant("s", "stable"),
+            ["802-3-ethernet.assigned-mac-address"],
+            id="ethernet_mac_stable",
+        ),
+        pytest.param(
+            "/org/freedesktop/NetworkManager/Settings/1",
+            "eth0",
+            "802-3-ethernet",
+            "assigned-mac-address",
+            Variant("s", "02:00:00:00:00:01"),
+            ["802-3-ethernet.assigned-mac-address"],
+            id="ethernet_mac_fixed",
+        ),
+        pytest.param(
+            "/org/freedesktop/NetworkManager/Settings/38",
+            "eth0.10",
+            "vlan",
+            "flags",
+            Variant("u", 1),
+            [],
+            id="vlan_reorder_headers",
+        ),
+        pytest.param(
+            "/org/freedesktop/NetworkManager/Settings/38",
+            "eth0.10",
+            "vlan",
+            "flags",
+            Variant("u", 3),
+            ["vlan.flags"],
+            id="vlan_gvrp",
+        ),
+    ],
+)
+async def test_unsupported_settings(
+    coresys: CoreSys,
+    network_manager_services: dict[str, DBusServiceMock | dict[str, DBusServiceMock]],
+    object_path: str,
+    interface_name: str,
+    section: str,
+    key: str,
+    value: Variant,
+    expected: list[str],
+):
+    """Test stored values Supervisor would overwrite make a profile unmanaged."""
+    settings_service = network_manager_services["network_connection_settings"][
+        object_path
+    ]
+    settings_service.settings[section][key] = value
+    await coresys.dbus.network.get(interface_name).settings.reload()
+
+    interface = Interface.from_dbus_interface(coresys.dbus.network.get(interface_name))
+
+    assert interface.unsupported_settings == expected
+    assert interface.supervisor_managed is (not expected)
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "expected"),
+    [
+        pytest.param(
+            "assigned-mac-address", Variant("s", "preserve"), [], id="mac_preserve"
+        ),
+        pytest.param(
+            "assigned-mac-address",
+            Variant("s", "random"),
+            ["802-11-wireless.assigned-mac-address"],
+            id="mac_random",
+        ),
+        pytest.param("powersave", Variant("u", 0), [], id="powersave_default"),
+        pytest.param(
+            "powersave",
+            Variant("u", 2),
+            ["802-11-wireless.powersave"],
+            id="powersave_disabled",
+        ),
+    ],
+)
+async def test_unsupported_settings_wireless(
+    coresys: CoreSys,
+    active_wifi_settings_service: ConnectionSettingsService,
+    key: str,
+    value: Variant,
+    expected: list[str],
+):
+    """Test stored wifi values Supervisor would overwrite make a profile unmanaged."""
+    active_wifi_settings_service.settings["802-11-wireless"][key] = value
+    await coresys.dbus.network.get("wlan0").update()
+
+    interface = Interface.from_dbus_interface(coresys.dbus.network.get("wlan0"))
+
+    assert interface.unsupported_settings == expected
+    assert interface.supervisor_managed is (not expected)
