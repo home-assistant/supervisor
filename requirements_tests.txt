@@ -12,4 +12,4 @@ pytest==9.2.0
 ruff==0.17.7
 time-machine==3.6.0
 types-pyyaml==6.0.12.20261215
-urllib3==2.8.0
+urllib3==2.8.1
