@@ -22,7 +22,13 @@ from supervisor.docker.const import (
     MountBindOptions,
     MountType,
 )
-from supervisor.docker.manager import CommandReturn, DockerAPI, PullLogEntry
+from supervisor.docker.manager import (
+    CommandReturn,
+    DockerAPI,
+    DockerDiskUsage,
+    DockerImageUsage,
+    PullLogEntry,
+)
 from supervisor.exceptions import (
     DockerContainerNotFoundError,
     DockerContainerNotRunningError,
@@ -1364,3 +1370,116 @@ async def test_run_command_with_cap_drop(docker: DockerAPI):
     host_config = docker.containers.create.call_args.args[0]["HostConfig"]
     assert host_config["CapAdd"] == ["SYS_TIME"]
     assert host_config["CapDrop"] == ["NET_RAW"]
+
+
+def _disk_usage_legacy(
+    images: list[dict], containers: list[dict], build_cache: list[dict]
+) -> dict:
+    """Return a verbose disk usage response of Docker API before 1.52."""
+    return {
+        "LayersSize": 1500,
+        "Images": images,
+        "Containers": containers,
+        "BuildCache": build_cache,
+    }
+
+
+def _disk_usage_verbose(
+    images: list[dict], containers: list[dict], build_cache: list[dict]
+) -> dict:
+    """Return a verbose disk usage response of Docker API 1.52 and later."""
+    return {
+        "ImageUsage": {"TotalSize": 1500, "Items": images},
+        "ContainerUsage": {"Items": containers},
+        "BuildCacheUsage": {"Items": build_cache},
+    }
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        pytest.param(_disk_usage_legacy, id="legacy"),
+        pytest.param(_disk_usage_verbose, id="usage"),
+    ],
+)
+async def test_disk_usage(
+    coresys: CoreSys,
+    build_cache_query: AsyncMock,
+    usage: Callable[[list[dict], list[dict], list[dict]], dict],
+):
+    """Test Docker disk usage is parsed from both response formats."""
+    build_cache_query.return_value = usage(
+        [
+            {
+                "Id": "sha256:a",
+                "RepoTags": ["a:1"],
+                "Size": 1000,
+                "SharedSize": 200,
+                "Containers": 1,
+            },
+            {
+                "Id": "sha256:b",
+                "RepoTags": None,
+                "Size": 700,
+                "SharedSize": -1,
+                "Containers": 0,
+            },
+        ],
+        [{"SizeRw": 10}, {"SizeRw": None}, {}],
+        [
+            {"ID": "x", "Size": 40, "Shared": False},
+            {"ID": "y", "Size": 60, "Shared": True},
+        ],
+    )
+
+    assert await coresys.docker.disk_usage() == DockerDiskUsage(
+        images=[
+            DockerImageUsage(["a:1"], 800, 1),
+            DockerImageUsage([], 700, 0),
+        ],
+        images_size=1500,
+        containers_size=10,
+        build_cache_size=100,
+    )
+
+
+async def test_disk_usage_cached(coresys: CoreSys, build_cache_query: AsyncMock):
+    """Test Docker disk usage is cached for a minute."""
+    build_cache_query.return_value = {"ImageUsage": {"TotalSize": 1, "Items": []}}
+
+    with patch("supervisor.docker.manager.time.monotonic") as monotonic:
+        monotonic.return_value = 1000
+        await coresys.docker.disk_usage()
+        monotonic.return_value = 1059
+        await coresys.docker.disk_usage()
+        assert build_cache_query.call_count == 1
+
+        monotonic.return_value = 1061
+        await coresys.docker.disk_usage()
+        assert build_cache_query.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("side_effect", "error"),
+    [
+        pytest.param(TimeoutError, DockerTimeoutError, id="timeout"),
+        pytest.param(
+            aiodocker.DockerError(500, {"message": "boom"}), DockerError, id="error"
+        ),
+    ],
+)
+async def test_disk_usage_error(
+    coresys: CoreSys,
+    build_cache_query: AsyncMock,
+    side_effect: BaseException,
+    error: type[DockerError],
+):
+    """Test Docker disk usage errors are wrapped and not cached."""
+    build_cache_query.side_effect = side_effect
+
+    with pytest.raises(error):
+        await coresys.docker.disk_usage()
+
+    build_cache_query.side_effect = None
+    build_cache_query.return_value = {"ImageUsage": {"TotalSize": 1, "Items": []}}
+    assert (await coresys.docker.disk_usage()).images_size == 1
