@@ -1,43 +1,55 @@
-change-template: "- #$NUMBER $TITLE @$AUTHOR"
+change-template: "- $CHANGE_REFERENCE $CHANGE_TITLE @$CHANGE_AUTHOR"
 sort-direction: ascending
 
 categories:
   - title: ":boom: Breaking Changes"
-    label: "breaking-change"
+    when:
+      label: "breaking-change"
 
   - title: ":sparkles: New Features"
-    label: "new-feature"
+    when:
+      label: "new-feature"
 
   - title: ":bug: Bug Fixes"
-    label: "bugfix"
+    when:
+      label: "bugfix"
 
   - title: ":gem: Style"
-    label: "style"
+    when:
+      label: "style"
 
   - title: ":package: Refactor"
-    label: "refactor"
+    when:
+      label: "refactor"
 
   - title: ":rocket: Performance"
-    label: "performance"
+    when:
+      label: "performance"
 
   - title: ":rotating_light: Test"
-    label: "test"
+    when:
+      label: "test"
 
   - title: ":hammer_and_wrench: Build"
-    label: "build"
+    when:
+      label: "build"
 
   - title: ":gear: CI"
-    label: "ci"
+    when:
+      label: "ci"
 
   - title: ":recycle: Chore"
-    label: "chore"
+    when:
+      label: "chore"
 
   - title: ":wastebasket: Revert"
-    label: "revert"
+    when:
+      label: "revert"
 
   - title: ":arrow_up: Dependency Updates"
-    label: "dependencies"
     collapse-after: 1
+    when:
+      label: "dependencies"
 
 include-labels:
   - "breaking-change"
