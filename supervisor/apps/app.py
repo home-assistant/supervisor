@@ -494,9 +494,7 @@ class App(AppModel):
 
     async def load(self) -> None:
         """Async initialize of object."""
-        self._manual_stop = (
-            await self.sys_hardware.helper.last_boot() != self.sys_config.last_boot
-        )
+        self._manual_stop = not await self.sys_hardware.helper.is_same_boot()
 
         self._listeners.append(
             self.sys_bus.register_event(

@@ -716,6 +716,52 @@ async def test_start_after_supervisor_restart_starts_core_if_container_missing(
 
 
 @pytest.mark.usefixtures("core_start_base_mocks")
+async def test_start_after_supervisor_restart_with_clock_stepped(
+    coresys: CoreSys, caplog: pytest.LogCaptureFixture
+):
+    """A Supervisor restart is detected by the boot ID after the clock was stepped.
+
+    The boot time from /proc/stat moves when the clock is stepped, so it
+    no longer equals the stored one although the host did not reboot.
+    """
+    coresys.config.last_boot = await coresys.hardware.helper.last_boot() + timedelta(
+        seconds=3
+    )
+    coresys.config.last_boot_id = "9f1c2b6e-0c1d-4d2a-8f5e-3b7a1e2d4c5f"
+
+    with (
+        patch.object(
+            HwHelper, "boot_id", return_value="9f1c2b6e-0c1d-4d2a-8f5e-3b7a1e2d4c5f"
+        ),
+        patch.object(
+            coresys.homeassistant.core.instance,
+            "is_initialize",
+            new=AsyncMock(return_value=True),
+        ),
+    ):
+        await coresys.core.start()
+
+    assert "Detected Supervisor restart" in caplog.text
+    coresys.services.reset.assert_not_awaited()
+
+
+async def test_update_last_boot_stores_boot_id(coresys: CoreSys):
+    """The boot time and the boot ID of the current boot are both stored."""
+    boot_time = utcnow()
+    with (
+        patch.object(HwHelper, "last_boot", return_value=boot_time),
+        patch.object(
+            HwHelper, "boot_id", return_value="9f1c2b6e-0c1d-4d2a-8f5e-3b7a1e2d4c5f"
+        ),
+        patch.object(coresys.config, "save_data", new=AsyncMock()),
+    ):
+        await coresys.core._update_last_boot()  # pylint: disable=protected-access
+
+    assert coresys.config.last_boot == boot_time
+    assert coresys.config.last_boot_id == "9f1c2b6e-0c1d-4d2a-8f5e-3b7a1e2d4c5f"
+
+
+@pytest.mark.usefixtures("core_start_base_mocks")
 async def test_start_after_supervisor_restart_releases_port_before_core_start(
     coresys: CoreSys,
 ):

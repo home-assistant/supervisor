@@ -14,6 +14,7 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 
 _PROC_STAT: Path = Path("/proc/stat")
+_PROC_BOOT_ID: Path = Path("/proc/sys/kernel/random/boot_id")
 _RE_BOOT_TIME: re.Pattern = re.compile(r"btime (\d+)")
 
 _RE_HIDE_SYSFS: re.Pattern = re.compile(r"/sys/devices/virtual/(?:tty|block|vc)/.*")
@@ -34,6 +35,7 @@ class HwHelper(CoreSysAttributes):
         """Init hardware object."""
         self.coresys = coresys
         self._last_boot: datetime | None = None
+        self._boot_id: str | None = None
         self._gpio_mount_paths: tuple[str, ...] = ()
 
     @property
@@ -83,6 +85,33 @@ class HwHelper(CoreSysAttributes):
 
         self._last_boot = datetime.fromtimestamp(int(found.group(1)), UTC)
         return self._last_boot
+
+    async def boot_id(self) -> str | None:
+        """Return the kernel's ID of the current boot."""
+        if self._boot_id:
+            return self._boot_id
+
+        try:
+            boot_id: str = await self.sys_run_in_executor(
+                _PROC_BOOT_ID.read_text, encoding="utf-8"
+            )
+        except OSError as err:
+            _LOGGER.error("Can't read boot ID: %s", err)
+            return None
+
+        self._boot_id = boot_id.strip() or None
+        return self._boot_id
+
+    async def is_same_boot(self) -> bool:
+        """Return True if the host has not rebooted since the last startup.
+
+        The boot ID is compared where both are known. The boot time from
+        /proc/stat is only the fallback: it is the wall clock minus the
+        uptime, so it moves whenever the clock is stepped.
+        """
+        if (boot_id := await self.boot_id()) and self.sys_config.last_boot_id:
+            return boot_id == self.sys_config.last_boot_id
+        return await self.last_boot() == self.sys_config.last_boot
 
     def hide_virtual_device(self, udev_device: pyudev.Device) -> bool:
         """Small helper to hide not needed Devices."""
