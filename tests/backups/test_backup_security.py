@@ -364,6 +364,14 @@ def _file(name: str, data: bytes) -> tarfile.TarInfo:
             tarfile.LinkOutsideDestinationError,
             id="through_symlink",
         ),
+        pytest.param(
+            [
+                _link("dir", tarfile.SYMTYPE, "."),
+                _link("hl", tarfile.LNKTYPE, "dir/../../victim"),
+            ],
+            tarfile.LinkOutsideDestinationError,
+            id="parent_through_symlink",
+        ),
     ],
 )
 def test_hardlink_outside_rejected(
@@ -444,23 +452,25 @@ async def test_app_restore_rejects_hardlink_outside(
 
 
 @pytest.mark.parametrize("name", ["data", "homeassistant.json"])
-async def test_homeassistant_restore_rejects_symlink_entry(
+async def test_homeassistant_restore_keeps_symlink_entry(
     coresys: CoreSys, tmp_supervisor_data: Path, tmp_path: Path, name: str
 ) -> None:
-    """Test that Home Assistant restore rejects a symlink in place of an entry it reads."""
+    """Test that Home Assistant restore does not follow a symlink named like an entry it reads.
+
+    Old backups have the config folder at the root, which may hold such a symlink.
+    """
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "leaked.txt").write_text("secret")
-    existing = coresys.config.path_homeassistant / "existing.txt"
-    existing.write_text("keep")
     tar_path = tmp_supervisor_data / "homeassistant.tar.gz"
     _create_tar_gz(tar_path, [_link(name, tarfile.SYMTYPE, str(outside))])
 
     tar_file = SecureTarFile(tar_path, gzip=True)
-    with pytest.raises(BackupInvalidError):
-        await coresys.homeassistant.restore(tar_file)
+    await coresys.homeassistant.restore(tar_file)
 
-    assert existing.read_text() == "keep"
+    restored = coresys.config.path_homeassistant / name
+    assert restored.is_symlink()
+    assert restored.readlink() == outside
     assert not (coresys.config.path_homeassistant / "leaked.txt").exists()
 
 

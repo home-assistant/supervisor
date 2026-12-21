@@ -15,7 +15,7 @@ from securetar import AddFileError, SecureTarError, SecureTarFile, atomic_conten
 import voluptuous as vol
 from voluptuous.humanize import humanize_error
 
-from ..backups.utils import backup_tar_filter, reject_extracted_symlinks
+from ..backups.utils import backup_tar_filter
 from ..const import (
     ATTR_ACCESS_TOKEN,
     ATTR_AUDIO_INPUT,
@@ -574,11 +574,9 @@ class HomeAssistant(FileConfiguration, CoreSysAttributes):
                         f"Can't read tarfile {tar_file}: {err}", _LOGGER.error
                     ) from err
 
-                # Entries read below are followed if they are symlinks
-                reject_extracted_symlinks(temp_path, ("data", "homeassistant.json"))
-
-                # Check old backup format v1
-                if not temp_data.exists():
+                # Old backup format v1 has the config folder at the root. A
+                # symlink named data is part of such a config, never follow it.
+                if temp_data.is_symlink() or not temp_data.exists():
                     temp_data = temp_path
 
                 _LOGGER.info("Restore Home Assistant Core config folder")
@@ -605,7 +603,7 @@ class HomeAssistant(FileConfiguration, CoreSysAttributes):
 
                 _LOGGER.info("Restore Home Assistant Core config folder done")
 
-                if not temp_meta.exists():
+                if temp_meta.is_symlink() or not temp_meta.exists():
                     return None
                 _LOGGER.info("Restore Home Assistant Core metadata")
 
