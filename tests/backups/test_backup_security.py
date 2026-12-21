@@ -364,14 +364,6 @@ def _file(name: str, data: bytes) -> tarfile.TarInfo:
             tarfile.LinkOutsideDestinationError,
             id="through_symlink",
         ),
-        pytest.param(
-            [
-                _link("dir", tarfile.SYMTYPE, "."),
-                _link("hl", tarfile.LNKTYPE, "dir/../victim"),
-            ],
-            tarfile.LinkOutsideDestinationError,
-            id="parent_through_symlink",
-        ),
     ],
 )
 def test_hardlink_outside_rejected(
@@ -395,6 +387,35 @@ def test_hardlink_outside_rejected(
 
     assert victim.read_text() == "original"
     assert not (dest / "hl").exists()
+
+
+def test_hardlink_parent_through_symlink_stays_inside(tmp_path: Path) -> None:
+    """Test that a hard link target is normalized before it is checked and used.
+
+    As given, dir/../victim leaves the destination through the symlink, while
+    its normalized form is a file inside of the destination.
+    """
+    victim = tmp_path / "victim"
+    victim.write_text("original")
+    tar_path = tmp_path / "test.tar.gz"
+    _create_tar_gz(
+        tar_path,
+        [
+            _file("victim", b"inside"),
+            _link("dir", tarfile.SYMTYPE, "."),
+            _link("hl", tarfile.LNKTYPE, "dir/../victim"),
+            _file("hl", b"overwritten"),
+        ],
+        {"victim": b"inside", "hl": b"overwritten"},
+    )
+
+    dest = tmp_path / "out"
+    dest.mkdir()
+    with tarfile.open(tar_path, "r:gz") as tar:
+        tar.extractall(path=dest, filter=backup_tar_filter)
+
+    assert victim.read_text() == "original"
+    assert (dest / "victim").read_text() == "overwritten"
 
 
 def test_internal_hardlink_and_outside_symlink_kept(tmp_path: Path) -> None:

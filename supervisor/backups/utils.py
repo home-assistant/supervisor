@@ -3,6 +3,7 @@
 from collections.abc import Iterable
 import hashlib
 import logging
+import os
 from pathlib import Path
 import re
 import tarfile
@@ -27,10 +28,15 @@ def backup_tar_filter(member: tarfile.TarInfo, dest_path: str) -> tarfile.TarInf
     additionally rejects hard links to a target outside of the destination.
     """
     filtered = tarfile.tar_filter(member, dest_path)
-    if member.islnk():
-        # Only called for its link target check, tar_filter has none
-        tarfile.data_filter(member, dest_path)
-    return filtered
+    if not member.islnk():
+        return filtered
+
+    # Depending on the Python version, data_filter checks the link target as
+    # given or normalized. Normalize first so it checks what gets extracted.
+    linkname = os.path.normpath(member.linkname)
+    # Only called for its link target check, tar_filter has none
+    tarfile.data_filter(member.replace(linkname=linkname, deep=False), dest_path)
+    return filtered.replace(linkname=linkname, deep=False)
 
 
 def reject_extracted_symlinks(path: Path, names: Iterable[str]) -> None:
