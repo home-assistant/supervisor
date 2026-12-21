@@ -367,7 +367,7 @@ def _file(name: str, data: bytes) -> tarfile.TarInfo:
         pytest.param(
             [
                 _link("dir", tarfile.SYMTYPE, "."),
-                _link("hl", tarfile.LNKTYPE, "dir/../../victim"),
+                _link("hl", tarfile.LNKTYPE, "dir/../victim"),
             ],
             tarfile.LinkOutsideDestinationError,
             id="parent_through_symlink",
