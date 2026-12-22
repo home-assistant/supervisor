@@ -1,13 +1,11 @@
 """Test git repository."""
 
-from __future__ import annotations
-
 import asyncio
-import configparser
+import os
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
+import subprocess
+from unittest.mock import AsyncMock, patch
 
-from git import GitCommandError, InvalidGitRepositoryError, NoSuchPathError
 import pytest
 
 from supervisor.coresys import CoreSys
@@ -18,269 +16,386 @@ from supervisor.store.git import GitRepo
 REPO_URL = "https://github.com/awesome-developer/awesome-repo"
 
 
-@pytest.fixture(name="clone_from")
-async def fixture_clone_from():
-    """Mock git clone_from."""
-    with patch("git.Repo.clone_from") as clone_from:
-        yield clone_from
+@pytest.fixture(autouse=True)
+def git_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the developer's git config (e.g. commit signing) out of the tests."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Test")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "test@example.com")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "Test")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "test@example.com")
+    # Submodules of the local test repositories use the file transport
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "protocol.file.allow")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "always")
 
 
-@pytest.mark.parametrize("branch", [None, "dev"])
-async def test_git_clone(
-    coresys: CoreSys, tmp_path: Path, clone_from: AsyncMock, branch: str | None
-):
-    """Test git clone."""
-    fragment = f"#{branch}" if branch else ""
-    repo = GitRepo(coresys, tmp_path, f"{REPO_URL}{fragment}")
+def _git(path: Path, *args: str) -> str:
+    """Run git in the given repository and return its output."""
+    return subprocess.run(
+        ["git", *args], cwd=path, check=True, capture_output=True, text=True
+    ).stdout.strip()
 
+
+def _commit_version(path: Path, version: str) -> None:
+    """Commit config.yaml with the given version."""
+    (path / "config.yaml").write_text(f"version: {version}\n")
+    _git(path, "add", "config.yaml")
+    _git(path, "commit", "-m", f"Release {version}")
+
+
+def _init_upstream(path: Path, object_format: str = "sha1") -> Path:
+    """Create an upstream repository with a single commit on main."""
+    path.mkdir()
+    _git(path, "init", f"--object-format={object_format}", "--initial-branch=main")
+    _commit_version(path, "1.0.0")
+    return path
+
+
+def _url(path: Path) -> str:
+    """Return a URL for a local repository.
+
+    Git only honors --depth for the file transport, not for plain local paths.
+    """
+    return f"file://{path}"
+
+
+@pytest.fixture(name="upstream")
+def fixture_upstream(tmp_path: Path) -> Path:
+    """Return an upstream repository."""
+    return _init_upstream(tmp_path / "upstream")
+
+
+@pytest.fixture(name="repo")
+async def fixture_repo(coresys: CoreSys, tmp_path: Path, upstream: Path) -> GitRepo:
+    """Return a cloned repository of upstream."""
+    repo = GitRepo(coresys, tmp_path / "clone", _url(upstream))
     await repo.clone.__wrapped__(repo)
-
-    kwargs = {"recursive": True, "depth": 1, "shallow-submodules": True}
-    if branch:
-        kwargs["branch"] = branch
-
-    clone_from.assert_called_once_with(
-        REPO_URL,
-        str(tmp_path),
-        **kwargs,
-    )
+    return repo
 
 
 @pytest.mark.parametrize(
-    "git_error",
+    ("fragment", "expected_version"),
     [
-        InvalidGitRepositoryError(),
-        NoSuchPathError(),
-        GitCommandError("clone"),
-        UnicodeDecodeError("decode", b"", 0, 0, ""),
+        pytest.param("", "1.0.0", id="default-branch"),
+        pytest.param("#dev", "2.0.0", id="branch"),
     ],
 )
-async def test_git_clone_error(
-    coresys: CoreSys, tmp_path: Path, clone_from: AsyncMock, git_error: Exception
+async def test_git_clone(
+    coresys: CoreSys,
+    tmp_path: Path,
+    upstream: Path,
+    fragment: str,
+    expected_version: str,
 ):
-    """Test git clone error."""
-    repo = GitRepo(coresys, tmp_path, REPO_URL)
+    """Test git clone creates a shallow clone of the requested branch."""
+    _git(upstream, "checkout", "-b", "dev")
+    _commit_version(upstream, "2.0.0")
+    _git(upstream, "checkout", "main")
 
-    clone_from.side_effect = git_error
+    repo = GitRepo(coresys, tmp_path / "clone", f"{_url(upstream)}{fragment}")
+    await repo.clone.__wrapped__(repo)
+
+    assert (repo.path / "config.yaml").read_text() == f"version: {expected_version}\n"
+    assert _git(repo.path, "rev-list", "--count", "HEAD") == "1"
+
+
+async def test_git_clone_error(coresys: CoreSys, tmp_path: Path):
+    """Test git clone error."""
+    repo = GitRepo(coresys, tmp_path / "clone", _url(tmp_path / "missing"))
+
     with pytest.raises(StoreGitCloneError):
         await repo.clone.__wrapped__(repo)
 
     assert len(coresys.resolution.suggestions) == 0
 
 
-async def test_git_load(coresys: CoreSys, tmp_path: Path):
-    """Test git load."""
+async def test_git_not_executable(coresys: CoreSys, tmp_path: Path):
+    """Test a git binary that cannot be executed is reported as git error."""
+    repo = GitRepo(coresys, tmp_path / "clone", REPO_URL)
+
+    with (
+        patch(
+            "supervisor.store.git.asyncio.create_subprocess_exec",
+            side_effect=PermissionError("Permission denied"),
+        ),
+        pytest.raises(StoreGitCloneError),
+    ):
+        await repo.clone.__wrapped__(repo)
+
+
+async def test_git_load_clones_missing_repository(coresys: CoreSys, tmp_path: Path):
+    """Test git load clones if the repository directory is missing or empty."""
     repo_dir = tmp_path / "repo"
     repo = GitRepo(coresys, repo_dir, REPO_URL)
     repo.clone = AsyncMock()
 
-    # Test with non-existing git repo root directory
     await repo.load()
-    assert repo.clone.call_count == 1
+    assert repo.clone.await_count == 1
 
-    repo.clone.reset_mock()
-
-    # Test with existing git repo root directory, but empty
     repo_dir.mkdir()
     await repo.load()
-    assert repo.clone.call_count == 1
-
-    repo.clone.reset_mock()
-
-    # Pretend we have a repo
-    (repo_dir / ".git").mkdir()
-
-    with patch("git.Repo") as mock_repo:
-        await repo.load()
-        assert repo.clone.call_count == 0
-        assert mock_repo.call_count == 1
+    assert repo.clone.await_count == 2
 
 
-async def test_git_load_updates_origin_remote_url(coresys: CoreSys, tmp_path: Path):
+async def test_git_load(coresys: CoreSys, repo: GitRepo, upstream: Path):
+    """Test git load of an existing repository allows pulling it."""
+    loaded = GitRepo(coresys, repo.path, repo.url)
+    assert await loaded.pull.__wrapped__(loaded) is False
+
+    await loaded.load()
+    _commit_version(upstream, "1.0.1")
+
+    assert await loaded.pull.__wrapped__(loaded) is True
+    assert (repo.path / "config.yaml").read_text() == "version: 1.0.1\n"
+
+
+async def test_git_load_updates_origin_remote_url(
+    coresys: CoreSys, repo: GitRepo, tmp_path: Path
+):
     """Test git load updates an existing origin remote URL."""
+    moved = GitRepo(coresys, repo.path, _url(tmp_path / "moved"))
 
-    class MockRemotes(list):
-        """Minimal remote container with GitPython-style origin attribute."""
+    await moved.load()
 
-        @property
-        def origin(self):
-            """Return origin remote."""
-            return self[0]
+    assert _git(repo.path, "remote", "get-url", "origin") == moved.url
 
-    repo = GitRepo(coresys, tmp_path, REPO_URL)
 
-    # Pretend we have a repo
-    (tmp_path / ".git").mkdir()
+async def test_git_load_without_origin_remote(coresys: CoreSys, repo: GitRepo):
+    """Test git load does not add a missing origin remote."""
+    _git(repo.path, "remote", "rename", "origin", "upstream")
 
-    origin = MagicMock()
-    origin.name = "origin"
-    origin.url = "https://github.com/awesome-developer/old-repo"
+    await repo.load()
 
-    mock_repo = MagicMock()
-    mock_repo.remotes = MockRemotes([origin])
+    assert _git(repo.path, "remote") == "upstream"
 
-    with patch("git.Repo", return_value=mock_repo):
+
+async def test_git_load_not_a_repository(coresys: CoreSys, tmp_path: Path):
+    """Test git load error if the directory is not a git repository."""
+    (tmp_path / "repo" / ".git").mkdir(parents=True)
+    repo = GitRepo(coresys, tmp_path / "repo", REPO_URL)
+
+    with pytest.raises(StoreGitError):
         await repo.load()
-
-    origin.set_url.assert_called_once_with(REPO_URL)
-
-
-async def test_git_load_corrupted_remotes_config(coresys: CoreSys, tmp_path: Path):
-    """Test git load raises StoreGitError when remotes config is corrupted."""
-    repo = GitRepo(coresys, tmp_path, REPO_URL)
-
-    # Pretend we have a repo
-    (tmp_path / ".git").mkdir()
-
-    mock_repo = MagicMock()
-    type(mock_repo).remotes = PropertyMock(
-        side_effect=configparser.MissingSectionHeaderError("config", 1, "garbage line")
-    )
-
-    with (
-        patch("git.Repo", return_value=mock_repo),
-        pytest.raises(StoreGitError, match="Cannot access remotes"),
-    ):
-        await repo.load()
-
-
-@pytest.mark.parametrize(
-    "git_errors",
-    [
-        InvalidGitRepositoryError(),
-        NoSuchPathError(),
-        GitCommandError("init"),
-        UnicodeDecodeError("decode", b"", 0, 0, ""),
-        GitCommandError("fsck"),
-    ],
-)
-async def test_git_load_error(coresys: CoreSys, tmp_path: Path, git_errors: Exception):
-    """Test git load error."""
-    coresys.hardware.disk.get_disk_free_space = lambda x: 5000
-    repo = GitRepo(coresys, tmp_path, REPO_URL)
-
-    # Pretend we have a repo
-    (tmp_path / ".git").mkdir()
-
-    with patch("git.Repo") as mock_repo:
-        mock_repo.side_effect = git_errors
-        with pytest.raises(StoreGitError):
-            await repo.load()
 
     assert len(coresys.resolution.suggestions) == 0
 
 
-@pytest.mark.parametrize(
-    ("remote_commit", "changed"),
-    [
-        pytest.param("abcdef0", False, id="unchanged"),
-        pytest.param("fedcba0", True, id="changed"),
-    ],
-)
-async def test_git_pull_checks_remote_with_repository_config(
-    coresys: CoreSys, tmp_path: Path, remote_commit: str, changed: bool
-):
-    """Test pull can check a remote that requires repository-local configuration."""
-    repo = GitRepo(coresys, tmp_path, REPO_URL)
-    mock_repo = MagicMock()
-    origin = mock_repo.remotes.origin
-    origin.name = "origin"
-    origin.url = REPO_URL
-    mock_repo.remotes.__iter__.return_value = [origin]
-    mock_repo.active_branch.name = "main"
-    mock_repo.commit.side_effect = {
-        "main": "abcdef0",
-        "origin/main": remote_commit,
-    }.__getitem__
-    mock_repo.git.ls_remote.return_value = ""
-    repo.repo = mock_repo
+async def test_git_load_ignores_parent_repository(coresys: CoreSys, upstream: Path):
+    """Test git load does not use a repository containing the directory."""
+    (upstream / "repo").mkdir()
+    (upstream / "repo" / "file").touch()
+    repo = GitRepo(coresys, upstream / "repo", REPO_URL)
 
-    with patch("git.Git") as unbound_git:
-        unbound_git.return_value.ls_remote.side_effect = GitCommandError(
-            "ls-remote", 128, stderr="Authentication failed"
-        )
-        assert await repo.pull.__wrapped__(repo) is changed
-
-    mock_repo.git.ls_remote.assert_called_once_with("--heads", REPO_URL)
-    origin.fetch.assert_called_once_with(**{"update-shallow": True, "depth": 1})
-    reset_call = call("origin/main", hard=True)
-    assert mock_repo.git.reset.call_args_list == [reset_call] * int(changed)
+    with pytest.raises(StoreGitError):
+        await repo.load()
 
 
-async def test_git_pull_remote_check_failure(coresys: CoreSys, tmp_path: Path):
-    """Test a remote check failure stops the update without marking corruption."""
-    repo = GitRepo(coresys, tmp_path, REPO_URL)
-    mock_repo = MagicMock()
-    repo.repo = mock_repo
-    error = GitCommandError("ls-remote", 128, stderr="Authentication failed")
-    mock_repo.git.ls_remote.side_effect = error
-    unbound_git = MagicMock()
-    unbound_git.ls_remote.side_effect = error
+async def test_git_load_integrity_check_failure(coresys: CoreSys, repo: GitRepo):
+    """Test git load raises StoreGitError when the integrity check fails."""
+    (repo.path / ".git" / "refs" / "heads" / "main").write_text(f"{'0' * 40}\n")
 
-    with (
-        patch("git.Git", return_value=unbound_git),
-        pytest.raises(StoreGitError) as raised,
-    ):
+    with pytest.raises(StoreGitError, match="Integrity check"):
+        await repo.load()
+
+    assert len(coresys.resolution.suggestions) == 0
+
+
+async def test_git_pull_corrupted_config(coresys: CoreSys, repo: GitRepo):
+    """Test git pull raises StoreGitError when the repository config is corrupted."""
+    (repo.path / ".git" / "config").write_text("garbage line\n")
+
+    with pytest.raises(StoreGitError, match="Cannot access remotes"):
         await repo.pull.__wrapped__(repo)
 
-    assert raised.value.__cause__ is error
-    mock_repo.git.ls_remote.assert_called_once_with("--heads", REPO_URL)
-    mock_repo.remotes.origin.fetch.assert_not_called()
-    mock_repo.git.reset.assert_not_called()
-    mock_repo.git.submodule.assert_not_called()
-    mock_repo.git.clean.assert_not_called()
+
+@pytest.mark.parametrize(
+    ("object_format", "hash_length"),
+    [
+        pytest.param("sha1", 40, id="sha1"),
+        pytest.param("sha256", 64, id="sha256"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("new_versions", "expected_version", "changed"),
+    [
+        pytest.param([], "1.0.0", False, id="unchanged"),
+        pytest.param(["1.0.1"], "1.0.1", True, id="changed"),
+        pytest.param(["1.0.1", "1.0.2"], "1.0.2", True, id="multiple-commits"),
+    ],
+)
+async def test_git_pull(
+    coresys: CoreSys,
+    tmp_path: Path,
+    object_format: str,
+    hash_length: int,
+    new_versions: list[str],
+    expected_version: str,
+    changed: bool,
+):
+    """Test pull updates the clone to the upstream commit."""
+    upstream = _init_upstream(tmp_path / "upstream", object_format)
+    repo = GitRepo(coresys, tmp_path / "clone", _url(upstream))
+    await repo.clone.__wrapped__(repo)
+
+    for version in new_versions:
+        _commit_version(upstream, version)
+
+    assert await repo.pull.__wrapped__(repo) is changed
+
+    assert (repo.path / "config.yaml").read_text() == f"version: {expected_version}\n"
+    head = _git(repo.path, "rev-parse", "HEAD")
+    assert head == _git(upstream, "rev-parse", "HEAD")
+    assert len(head) == hash_length
     assert not coresys.resolution.issues
 
 
-@pytest.mark.usefixtures("supervisor_internet")
-async def test_git_pull_missing_origin_remote(coresys: CoreSys, tmp_path: Path):
+async def test_git_pull_rewritten_history(repo: GitRepo, upstream: Path):
+    """Test pull follows an upstream branch which was force pushed."""
+    _git(upstream, "commit", "--amend", "-m", "Rewritten")
+
+    assert await repo.pull.__wrapped__(repo) is True
+
+    assert _git(repo.path, "rev-parse", "HEAD") == _git(upstream, "rev-parse", "HEAD")
+
+
+async def test_git_pull_branch_named_like_tag(repo: GitRepo, upstream: Path):
+    """Test pull compares branches if an annotated tag has the name of the branch."""
+    _git(upstream, "tag", "-a", "main", "-m", "Tag named like the branch")
+    _commit_version(upstream, "1.0.1")
+    assert await repo.pull.__wrapped__(repo) is True
+    _git(repo.path, "fetch", "--depth=1", "origin", "refs/tags/main:refs/tags/main")
+
+    assert await repo.pull.__wrapped__(repo) is False
+
+
+async def test_git_pull_cleans_untracked_files(repo: GitRepo):
+    """Test pull removes files which are not part of the repository."""
+    (repo.path / "untracked").touch()
+
+    assert await repo.pull.__wrapped__(repo) is False
+
+    assert not (repo.path / "untracked").exists()
+
+
+async def test_git_pull_updates_submodules(
+    coresys: CoreSys, tmp_path: Path, upstream: Path
+):
+    """Test clone and pull check out submodules."""
+    submodule = _init_upstream(tmp_path / "submodule")
+    _git(upstream, "submodule", "add", _url(submodule), "sub")
+    _git(upstream, "commit", "-m", "Add submodule")
+    repo = GitRepo(coresys, tmp_path / "clone", _url(upstream))
+    await repo.clone.__wrapped__(repo)
+    assert (repo.path / "sub" / "config.yaml").read_text() == "version: 1.0.0\n"
+
+    _commit_version(submodule, "1.0.1")
+    _git(upstream, "submodule", "update", "--remote")
+    _git(upstream, "commit", "-am", "Update submodule")
+
+    assert await repo.pull.__wrapped__(repo) is True
+    assert (repo.path / "sub" / "config.yaml").read_text() == "version: 1.0.1\n"
+
+
+async def test_git_pull_updates_origin_remote_url(
+    coresys: CoreSys, repo: GitRepo, upstream: Path, tmp_path: Path
+):
+    """Test pull follows a changed repository URL."""
+    moved = upstream.rename(tmp_path / "moved")
+    _commit_version(moved, "1.0.1")
+    repo.data["url"] = _url(moved)
+
+    assert await repo.pull.__wrapped__(repo) is True
+
+    assert _git(repo.path, "remote", "get-url", "origin") == _url(moved)
+
+
+async def test_git_pull_remote_check_failure(
+    coresys: CoreSys, repo: GitRepo, upstream: Path, tmp_path: Path
+):
+    """Test a remote check failure stops the update without marking corruption."""
+    upstream.rename(tmp_path / "gone")
+    head = _git(repo.path, "rev-parse", "HEAD")
+
+    with pytest.raises(StoreGitError, match="git ls-remote failed"):
+        await repo.pull.__wrapped__(repo)
+
+    assert _git(repo.path, "rev-parse", "HEAD") == head
+    assert not coresys.resolution.issues
+
+
+async def test_git_pull_missing_origin_remote(coresys: CoreSys, repo: GitRepo):
     """Test git pull with missing origin remote creates reset suggestion.
 
-    This tests the scenario where a repository exists but has no 'origin' remote,
-    which can happen if the remote was renamed or deleted. The pull operation
-    should create a CORRUPT_REPOSITORY issue with EXECUTE_RESET suggestion.
-
-    Fixes: SUPERVISOR-69Z, SUPERVISOR-172C
+    A repository without an 'origin' remote can exist if the remote was renamed
+    or deleted.
     """
-    repo = GitRepo(coresys, tmp_path, REPO_URL)
+    _git(repo.path, "remote", "remove", "origin")
 
-    # Create a mock git repo without an origin remote
-    mock_repo = MagicMock()
-    mock_repo.remotes = []  # Empty remotes list - no 'origin'
-    mock_repo.active_branch.name = "main"
-    repo.repo = mock_repo
+    with pytest.raises(StoreGitError):
+        await repo.pull.__wrapped__(repo)
 
-    with patch("git.Git") as mock_git:
-        mock_git.return_value.ls_remote = MagicMock()
-        with pytest.raises(StoreGitError):
-            await repo.pull.__wrapped__(repo)
-
-    # Verify resolution issue was created
     assert len(coresys.resolution.issues) == 1
     assert coresys.resolution.issues[0].type == IssueType.CORRUPT_REPOSITORY
     assert coresys.resolution.issues[0].context == ContextType.STORE
+    assert coresys.resolution.issues[0].reference == "clone"
 
-    # Verify reset suggestion was created
     assert len(coresys.resolution.suggestions) == 1
     assert coresys.resolution.suggestions[0].type == SuggestionType.EXECUTE_RESET
 
 
-async def test_git_pull_waits_while_git_is_paused(coresys: CoreSys, tmp_path: Path):
+async def test_git_pull_detached_head(coresys: CoreSys, repo: GitRepo):
+    """Test git pull of a clone without a checked out branch creates reset suggestion."""
+    _git(repo.path, "checkout", "--detach")
+
+    with pytest.raises(StoreGitError, match="git symbolic-ref failed"):
+        await repo.pull.__wrapped__(repo)
+
+    assert [issue.type for issue in coresys.resolution.issues] == [
+        IssueType.CORRUPT_REPOSITORY
+    ]
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data")
+async def test_git_reset(coresys: CoreSys, repo: GitRepo, upstream: Path):
+    """Test reset replaces a broken clone with a fresh one."""
+    (repo.path / ".git" / "config").write_text("garbage line\n")
+    _commit_version(upstream, "1.0.1")
+
+    await repo.reset.__wrapped__(repo)
+
+    assert (repo.path / "config.yaml").read_text() == "version: 1.0.1\n"
+    assert await repo.pull.__wrapped__(repo) is False
+
+
+async def test_git_cancel_kills_git(coresys: CoreSys, repo: GitRepo, tmp_path: Path):
+    """Test cancelling a git operation does not leave git running."""
+    hook = repo.path / ".git" / "hooks" / "post-checkout"
+    hook.write_text(f"#!/bin/sh\ntouch {tmp_path}/started\nexec sleep 60\n")
+    hook.chmod(0o755)
+
+    async with coresys.store.git_exec.running():
+        task = asyncio.create_task(repo._git("checkout", "--detach"))  # pylint: disable=protected-access
+        async with asyncio.timeout(10):
+            while not (tmp_path / "started").exists():
+                await asyncio.sleep(0.01)
+        task.cancel()
+        async with asyncio.timeout(5):
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+
+async def test_git_pull_waits_while_git_is_paused(coresys: CoreSys, repo: GitRepo):
     """Test pull does not run git until git is no longer paused."""
-    repo = GitRepo(coresys, tmp_path, REPO_URL)
-    mock_repo = MagicMock()
-    mock_repo.remotes.__iter__.return_value = []
-    mock_repo.active_branch.name = "main"
-    mock_repo.commit.return_value = "abcdef0"
-    repo.repo = mock_repo
+    with patch.object(GitRepo, "_git", return_value="main") as git:
+        async with coresys.store.git_exec.paused():
+            pull = asyncio.create_task(repo.pull.__wrapped__(repo))
+            await asyncio.sleep(0.1)
+            git.assert_not_called()
 
-    async with coresys.store.git_exec.paused():
-        pull = asyncio.create_task(repo.pull.__wrapped__(repo))
-        await asyncio.sleep(0.1)
-        mock_repo.git.ls_remote.assert_not_called()
-
-    assert await pull is False
-    mock_repo.git.ls_remote.assert_called_once()
+        assert await pull is False
+        git.assert_called()
 
 
 async def test_git_pause_waits_for_running_git(coresys: CoreSys):
