@@ -11,5 +11,5 @@ pytest-xdist==3.9.0
 pytest==9.2.0
 ruff==0.17.8
 time-machine==3.6.0
-types-pyyaml==6.0.12.20261216
+types-pyyaml==6.0.12.20261217
 urllib3==2.8.1
