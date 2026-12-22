@@ -956,7 +956,7 @@ class Backup(JobGroup):
                     *[mount.repair_trigger() for mount in nested_mounts],
                     return_exceptions=True,
                 )
-                for mount, result in zip(nested_mounts, results):
+                for mount, result in zip(nested_mounts, results, strict=True):
                     # An unreachable server leaves the trigger armed, so the
                     # mount recovers on the next access and must not fail a
                     # restore that succeeded. Anything else left the path

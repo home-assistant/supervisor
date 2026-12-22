@@ -4,7 +4,7 @@ from collections.abc import Iterable
 from dataclasses import asdict
 import errno
 import logging
-from typing import Any
+from typing import Any, ClassVar
 
 from ..bus import EventListener
 from ..const import FeatureFlag
@@ -179,7 +179,7 @@ class ResolutionManager(FileConfiguration, CoreSysAttributes):
             asdict(HealthChanged(False, sorted(self.unhealthy))),
         )
 
-    _OSERROR_UNHEALTHY_REASONS: dict[int, UnhealthyReason] = {
+    _OSERROR_UNHEALTHY_REASONS: ClassVar[dict[int, UnhealthyReason]] = {
         errno.EBADMSG: UnhealthyReason.OSERROR_BAD_MESSAGE,
     }
 

@@ -310,7 +310,9 @@ class BackupManager(FileConfiguration, JobGroup):
         )
         tasks = [
             self.sys_create_task(_load_backup(_location, tar_file))
-            for (_location, _), tar_files in zip(location_items, location_files)
+            for (_location, _), tar_files in zip(
+                location_items, location_files, strict=True
+            )
             for tar_file in tar_files
         ]
 
