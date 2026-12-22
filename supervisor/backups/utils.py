@@ -39,13 +39,23 @@ def backup_tar_filter(member: tarfile.TarInfo, dest_path: str) -> tarfile.TarInf
     return filtered.replace(linkname=linkname, deep=False)
 
 
-def reject_extracted_symlinks(path: Path, names: Iterable[str]) -> None:
-    """Raise if an entry Supervisor reads from an extracted backup is a symlink.
+def reject_unexpected_entries(
+    path: Path, *, files: Iterable[str] = (), folders: Iterable[str] = ()
+) -> None:
+    """Raise if an entry Supervisor reads from an extracted backup has the wrong type.
 
-    Must be run in executor.
+    Entries may be missing, but must not be a symlink or a special file. Must
+    be run in executor.
     """
-    for name in names:
-        if (path / name).is_symlink():
-            raise BackupInvalidError(
-                f"Backup entry {name} must not be a symlink", _LOGGER.error
-            )
+    for names, kind, is_kind in (
+        (files, "file", Path.is_file),
+        (folders, "folder", Path.is_dir),
+    ):
+        for name in names:
+            entry = path / name
+            if entry.exists(follow_symlinks=False) and not is_kind(
+                entry, follow_symlinks=False
+            ):
+                raise BackupInvalidError(
+                    f"Backup entry {name} must be a regular {kind}", _LOGGER.error
+                )

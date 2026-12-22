@@ -443,19 +443,33 @@ def test_internal_hardlink_and_outside_symlink_kept(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "name", ["addon.json", "image.tar", "data", "config", "apparmor.txt"]
+    ("name", "member_type"),
+    [
+        pytest.param("addon.json", tarfile.SYMTYPE, id="addon_json_symlink"),
+        pytest.param("image.tar", tarfile.SYMTYPE, id="image_tar_symlink"),
+        pytest.param("apparmor.txt", tarfile.SYMTYPE, id="apparmor_txt_symlink"),
+        pytest.param("data", tarfile.SYMTYPE, id="data_symlink"),
+        pytest.param("config", tarfile.SYMTYPE, id="config_symlink"),
+        pytest.param("addon.json", tarfile.FIFOTYPE, id="addon_json_fifo"),
+        pytest.param("addon.json", tarfile.DIRTYPE, id="addon_json_folder"),
+        pytest.param("data", tarfile.REGTYPE, id="data_file"),
+    ],
 )
-async def test_app_restore_rejects_symlink_entry(
-    install_app_ssh: App, tmp_supervisor_data: Path, tmp_path: Path, name: str
+async def test_app_restore_rejects_unexpected_entry(
+    install_app_ssh: App,
+    tmp_supervisor_data: Path,
+    tmp_path: Path,
+    name: str,
+    member_type: bytes,
 ) -> None:
-    """Test that app restore rejects a symlink in place of an entry it reads."""
+    """Test that app restore rejects an entry it reads having the wrong type."""
     outside = tmp_path / "outside"
     outside.mkdir()
     tar_path = tmp_supervisor_data / "addon.tar.gz"
-    _create_tar_gz(tar_path, [_link(name, tarfile.SYMTYPE, str(outside))])
+    _create_tar_gz(tar_path, [_link(name, member_type, str(outside))])
 
     tar_file = SecureTarFile(tar_path, gzip=True)
-    with pytest.raises(BackupInvalidError):
+    with pytest.raises(BackupInvalidError, match=f"Backup entry {name} must be"):
         await install_app_ssh.restore(tar_file)
 
 
@@ -493,6 +507,42 @@ async def test_homeassistant_restore_keeps_symlink_entry(
     assert restored.is_symlink()
     assert restored.readlink() == outside
     assert not (coresys.config.path_homeassistant / "leaked.txt").exists()
+
+
+METADATA = b'{"port": 9999}'
+
+
+@pytest.mark.parametrize(
+    ("member_type", "size", "port"),
+    [
+        pytest.param(tarfile.REGTYPE, len(METADATA), 9999, id="file_applied"),
+        pytest.param(tarfile.SYMTYPE, 0, 8123, id="symlink_ignored"),
+    ],
+)
+async def test_homeassistant_restore_metadata_only_from_file(
+    coresys: CoreSys,
+    tmp_supervisor_data: Path,
+    tmp_path: Path,
+    member_type: bytes,
+    size: int,
+    port: int,
+) -> None:
+    """Test that Home Assistant restore reads metadata from a regular file only."""
+    coresys.homeassistant.api_port = 8123
+    outside = tmp_path / "metadata.json"
+    outside.write_bytes(METADATA)
+    data_dir = tarfile.TarInfo(name="data")
+    data_dir.type = tarfile.DIRTYPE
+    data_dir.mode = 0o755
+    meta = _link("homeassistant.json", member_type, str(outside))
+    meta.size = size
+    tar_path = tmp_supervisor_data / "homeassistant.tar.gz"
+    _create_tar_gz(tar_path, [data_dir, meta], {"homeassistant.json": METADATA})
+
+    tar_file = SecureTarFile(tar_path, gzip=True)
+    await coresys.homeassistant.restore(tar_file)
+
+    assert coresys.homeassistant.api_port == port
 
 
 async def test_homeassistant_restore_rejects_hardlink_outside(

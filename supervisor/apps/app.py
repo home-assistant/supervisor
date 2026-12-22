@@ -23,7 +23,7 @@ from securetar import AddFileError, SecureTarFile, atomic_contents_add
 import voluptuous as vol
 from voluptuous.humanize import humanize_error
 
-from ..backups.utils import backup_tar_filter, reject_extracted_symlinks
+from ..backups.utils import backup_tar_filter, reject_unexpected_entries
 from ..bus import EventListener
 from ..const import (
     ATTR_ACCESS_TOKEN,
@@ -1975,10 +1975,11 @@ class App(AppModel):
                         filter=backup_tar_filter,
                     )
 
-                # Entries read during restore are followed if they are symlinks
-                reject_extracted_symlinks(
+                # Symlinks would be followed and special files can block reads
+                reject_unexpected_entries(
                     Path(tmp.name),
-                    ("addon.json", "image.tar", "data", "config", "apparmor.txt"),
+                    files=("addon.json", "image.tar", "apparmor.txt"),
+                    folders=("data", "config"),
                 )
 
                 data = read_json_file(Path(tmp.name, "addon.json"))
