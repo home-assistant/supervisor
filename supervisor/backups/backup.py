@@ -24,6 +24,7 @@ from securetar import (
     SecureTarFile,
     SecureTarReadError,
     atomic_contents_add,
+    backup_tar_filter,
 )
 import voluptuous as vol
 from voluptuous.humanize import humanize_error
@@ -84,7 +85,6 @@ from .const import (
     STREAM_BUF_SIZE,
     BackupType,
 )
-from .utils import backup_tar_filter
 from .validate import SCHEMA_BACKUP
 
 IGNORED_COMPARISON_FIELDS = {ATTR_PROTECTED, ATTR_DOCKER}

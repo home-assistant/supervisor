@@ -5,12 +5,11 @@ from pathlib import Path
 import tarfile
 
 import pytest
-from securetar import SecureTarFile
+from securetar import SecureTarFile, backup_tar_filter
 
 from supervisor.apps.app import App
 from supervisor.backups.backup import Backup
 from supervisor.backups.const import BackupType
-from supervisor.backups.utils import backup_tar_filter
 from supervisor.const import Folder
 from supervisor.coresys import CoreSys
 from supervisor.exceptions import BackupInvalidError
