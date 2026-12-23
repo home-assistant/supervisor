@@ -15,6 +15,7 @@ from securetar import AddFileError, SecureTarError, SecureTarFile, atomic_conten
 import voluptuous as vol
 from voluptuous.humanize import humanize_error
 
+from ..backups.utils import backup_tar_filter
 from ..const import (
     ATTR_ACCESS_TOKEN,
     ATTR_AUDIO_INPUT,
@@ -557,11 +558,12 @@ class HomeAssistant(FileConfiguration, CoreSysAttributes):
                 # extract backup
                 try:
                     with tar_file as backup:
-                        # The tar filter rejects path traversal and absolute names,
-                        # aborting restore of potentially crafted backups.
+                        # The filter rejects path traversal, absolute names and
+                        # hard links to outside of the folder, aborting restore
+                        # of potentially crafted backups.
                         backup.extractall(
                             path=temp_path,
-                            filter="tar",
+                            filter=backup_tar_filter,
                         )
                 except (tarfile.FilterError, SecureTarError) as err:
                     raise BackupInvalidError(
@@ -572,8 +574,10 @@ class HomeAssistant(FileConfiguration, CoreSysAttributes):
                         f"Can't read tarfile {tar_file}: {err}", _LOGGER.error
                     ) from err
 
-                # Check old backup format v1
-                if not temp_data.exists():
+                # Old backup format v1 has the config folder at the root. An
+                # entry named data which is not a folder is part of such a
+                # config, never follow it.
+                if not temp_data.is_dir(follow_symlinks=False):
                     temp_data = temp_path
 
                 _LOGGER.info("Restore Home Assistant Core config folder")
@@ -600,7 +604,7 @@ class HomeAssistant(FileConfiguration, CoreSysAttributes):
 
                 _LOGGER.info("Restore Home Assistant Core config folder done")
 
-                if not temp_meta.exists():
+                if not temp_meta.is_file(follow_symlinks=False):
                     return None
                 _LOGGER.info("Restore Home Assistant Core metadata")
 

@@ -84,6 +84,7 @@ from .const import (
     STREAM_BUF_SIZE,
     BackupType,
 )
+from .utils import backup_tar_filter
 from .validate import SCHEMA_BACKUP
 
 IGNORED_COMPARISON_FIELDS = {ATTR_PROTECTED, ATTR_DOCKER}
@@ -909,11 +910,12 @@ class Backup(JobGroup):
             try:
                 _LOGGER.info("Restore folder %s", name)
                 with folder_file as tar_file:
-                    # The tar filter rejects path traversal and absolute names,
-                    # aborting restore of potentially crafted backups.
+                    # The filter rejects path traversal, absolute names and
+                    # hard links to outside of the folder, aborting restore of
+                    # potentially crafted backups.
                     tar_file.extractall(
                         path=origin_dir,
-                        filter="tar",
+                        filter=backup_tar_filter,
                     )
                 _LOGGER.info("Restore folder %s done", name)
             except tarfile.FilterError as err:
