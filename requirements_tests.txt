@@ -1,4 +1,4 @@
-astroid==4.4.1
+astroid==4.4.2
 coverage==7.18.0
 mypy==2.5.0
 pre-commit==4.7.0
