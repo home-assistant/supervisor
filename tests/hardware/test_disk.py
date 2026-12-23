@@ -287,6 +287,49 @@ def test_get_dir_structure_sizes_zero_size_children(coresys, tmp_path):
     assert "children" not in result
 
 
+def test_get_dir_structure_sizes_hard_links(coresys: CoreSys, tmp_path: Path):
+    """Test a file with several hard links is counted once."""
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    synced = tmp_path / "synced"
+    synced.mkdir()
+
+    video = archive / "video.mp4"
+    video.write_bytes(b"x" * 1000)
+    (archive / "same_dir.mp4").hardlink_to(video)
+    (synced / "other_dir.mp4").hardlink_to(video)
+    (synced / "separate_copy.mp4").write_bytes(b"x" * 1000)
+
+    result = coresys.hardware.disk.get_dir_structure_sizes(tmp_path, max_depth=2)
+
+    assert result["used_bytes"] == 2000
+    assert sum(child["used_bytes"] for child in result["children"]) == 2000
+
+    # Nothing is remembered between two independent calls
+    result = coresys.hardware.disk.get_dir_structure_sizes(tmp_path)
+    assert result["used_bytes"] == 2000
+
+
+def test_get_dir_sizes_hard_links_across_paths(coresys: CoreSys, tmp_path: Path):
+    """Test a file hard linked in two of the paths is counted for the first one."""
+    media = tmp_path / "media"
+    media.mkdir()
+    share = tmp_path / "share"
+    share.mkdir()
+
+    video = media / "video.mp4"
+    video.write_bytes(b"x" * 1000)
+    (share / "video.mp4").hardlink_to(video)
+    (share / "notes.txt").write_bytes(b"x" * 10)
+
+    result = coresys.hardware.disk.get_dir_sizes({"media": media, "share": share})
+
+    assert result == [
+        {"id": "media", "label": "media", "used_bytes": 1000},
+        {"id": "share", "label": "share", "used_bytes": 10},
+    ]
+
+
 def test_try_get_emmc_life_time(coresys, tmp_path):
     """Test eMMC life time helper."""
     fake_life_time = tmp_path / "fake-mmcblk0-lifetime"
