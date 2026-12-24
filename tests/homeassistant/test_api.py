@@ -1,5 +1,6 @@
 """Test Home Assistant API."""
 
+import asyncio
 from contextlib import asynccontextmanager
 from http import HTTPStatus
 from pathlib import Path, PurePath
@@ -719,14 +720,24 @@ async def test_make_request_binds_unbound_container(
     assert api.core_socket_path == coresys.config.path_run / "core" / "core.sock"
 
 
+@pytest.mark.parametrize(
+    "inspect",
+    [
+        pytest.param(TimeoutError, id="fails"),
+        pytest.param(asyncio.Event().wait, id="stalls"),
+    ],
+)
 async def test_make_request_without_container_inspect_fails(
-    coresys: CoreSys, container: DockerContainer
+    coresys: CoreSys, container: DockerContainer, inspect: Any
 ):
     """Test a request reports a missing Core container if the inspect fails."""
     coresys.homeassistant.version = AwesomeVersion("2026.4.0")
-    container.show.side_effect = TimeoutError
+    container.show.side_effect = inspect
 
-    with pytest.raises(HomeAssistantAPIError, match="Core container is not running"):
+    with (
+        patch("supervisor.homeassistant.api.CONTAINER_LOOKUP_TIMEOUT", 0.01),
+        pytest.raises(HomeAssistantAPIError, match="Core container is not running"),
+    ):
         async with coresys.homeassistant.api.make_request("get", "api/test"):
             pass
 

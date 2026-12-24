@@ -46,6 +46,9 @@ GET_CORE_STATE_MIN_VERSION: AwesomeVersion = AwesomeVersion("2023.8.0.dev2023072
 # First nightly after https://github.com/home-assistant/core/pull/176976
 # added the endpoint. Requesting it from a dev build without the endpoint
 # fails gracefully (404 -> None).
+# The Docker client itself only gives up after 15 minutes
+CONTAINER_LOOKUP_TIMEOUT = 10
+
 HTTP_CONFIG_MIN_VERSION: AwesomeVersion = AwesomeVersion("2026.8.0.dev202607280000")
 
 
@@ -160,8 +163,9 @@ class HomeAssistantAPI(CoreSysAttributes):
             return
         # An attach or run can fail to inspect a container that does exist,
         # every inspect binds it
-        with suppress(DockerError):
-            await self.sys_homeassistant.core.instance.current_state()
+        with suppress(DockerError, TimeoutError):
+            async with asyncio.timeout(CONTAINER_LOOKUP_TIMEOUT):
+                await self.sys_homeassistant.core.instance.current_state()
 
     @property
     def core_socket_path(self) -> Path | None:
