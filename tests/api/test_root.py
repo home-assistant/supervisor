@@ -4,6 +4,7 @@
 from unittest.mock import AsyncMock, patch
 
 from aiohttp.test_utils import TestClient
+import pytest
 
 from supervisor.api.const import ATTR_AVAILABLE_UPDATES
 from supervisor.coresys import CoreSys
@@ -80,6 +81,28 @@ async def test_api_refresh_updates(api_client, coresys: CoreSys):
 
     assert coresys.updater.reload.called
     assert coresys.store.reload.called
+
+
+@pytest.mark.parametrize(
+    ("body", "auto_update_supervisor"),
+    [
+        pytest.param(None, True, id="no-body"),
+        pytest.param({"auto_update_supervisor": True}, True, id="auto-update"),
+        pytest.param({"auto_update_supervisor": False}, False, id="no-auto-update"),
+    ],
+)
+async def test_api_reload_updates_auto_update_supervisor(
+    coresys: CoreSys,
+    api_client: TestClient,
+    body: dict[str, bool] | None,
+    auto_update_supervisor: bool,
+) -> None:
+    """Test reload updates passes on whether to auto update Supervisor."""
+    with patch.object(type(coresys.updater), "reload") as reload:
+        resp = await api_client.post("/reload_updates", json=body)
+
+    assert resp.status == 200
+    reload.assert_awaited_once_with(auto_update_supervisor=auto_update_supervisor)
 
 
 async def test_api_reload_updates(
