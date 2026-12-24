@@ -952,6 +952,63 @@ async def test_api_proxy_mcp_headers_forwarded(
         assert response.headers.get("Mcp-Session-Id") == "test-session-123"
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "X-Speech-Content",
+        "Accept",
+        "Last-Event-ID",
+        "Mcp-Session-Id",
+        "MCP-Protocol-Version",
+        "Mcp-Method",
+        "Mcp-Name",
+    ],
+)
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        pytest.param(str, id="as_specified"),
+        pytest.param(str.lower, id="lower_case"),
+        pytest.param(str.upper, id="upper_case"),
+    ],
+)
+async def test_api_proxy_forwards_headers_in_any_case(
+    api_client: TestClient,
+    install_app_example: App,
+    name: str,
+    spelling: Callable[[str], str],
+):
+    """Test that a header is forwarded however the client spells its name."""
+    install_app_example.persist[ATTR_ACCESS_TOKEN] = "abc123"
+    install_app_example.data["homeassistant_api"] = True
+
+    with patch.object(HomeAssistantAPI, "make_request") as make_request:
+        mock_response = AsyncMock()
+        mock_response.status = 200
+        mock_response.content_type = "application/json"
+        mock_response.read.return_value = b"mocked response"
+        mock_response.headers = {}
+        make_request.return_value.__aenter__.return_value = mock_response
+
+        response = await api_client.get(
+            "/core/api/mcp",
+            headers={
+                "Authorization": "Bearer abc123",
+                "X-Not-Forwarded": "value",
+                spelling(name): "test-value",
+            },
+        )
+
+    assert response.status == 200
+    forwarded = {
+        key.lower(): value
+        for key, value in make_request.call_args[1]["headers"].items()
+    }
+    assert forwarded[name.lower()] == "test-value"
+    assert "x-not-forwarded" not in forwarded
+    assert "authorization" not in forwarded
+
+
 async def test_api_proxy_streaming_response(
     api_client: TestClient,
     install_app_example: App,

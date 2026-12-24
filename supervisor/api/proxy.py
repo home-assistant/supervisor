@@ -28,12 +28,18 @@ from .utils import stop_on_disconnect
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 
-FORWARD_HEADERS = (
-    "X-Speech-Content",
-    "Accept",
-    "Last-Event-ID",
-    "Mcp-Session-Id",
-    "MCP-Protocol-Version",
+# Request header names keep the case the client sent
+FORWARD_HEADERS = frozenset(
+    name.lower()
+    for name in (
+        "X-Speech-Content",
+        "Accept",
+        "Last-Event-ID",
+        "Mcp-Session-Id",
+        "MCP-Protocol-Version",
+        "Mcp-Method",
+        "Mcp-Name",
+    )
 )
 HEADER_HA_ACCESS = "X-Ha-Access"
 
@@ -178,7 +184,7 @@ class APIProxy(CoreSysAttributes):
                 headers={
                     name: value
                     for name, value in request.headers.items()
-                    if name in FORWARD_HEADERS
+                    if name.lower() in FORWARD_HEADERS
                 },
                 content_type=request.headers.get(CONTENT_TYPE),
                 data=request.content,
