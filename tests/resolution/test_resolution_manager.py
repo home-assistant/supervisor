@@ -516,7 +516,9 @@ async def test_core_compatible_suggestions(coresys: CoreSys):
             } == expected_types, f"unexpected filtering for Core {version}"
 
             # The legacy issue event payload applies the same filter
-            message = coresys.resolution._make_issue_message(issue)  # pylint: disable=protected-access
+            message = coresys.resolution._issue_event_data(  # pylint: disable=protected-access
+                issue, with_suggestions=True
+            )
             assert {
                 suggestion["type"] for suggestion in message["suggestions"]
             } == expected_types
@@ -525,7 +527,9 @@ async def test_core_compatible_suggestions(coresys: CoreSys):
             coresys.config.set_feature_flag(
                 FeatureFlag.SUPERVISOR_WEBSOCKET_V2_API, True
             )
-            message = coresys.resolution._make_issue_message(issue)  # pylint: disable=protected-access
+            message = coresys.resolution._issue_event_data(  # pylint: disable=protected-access
+                issue, with_suggestions=True
+            )
             assert {suggestion["type"] for suggestion in message["suggestions"]} == {
                 SuggestionType.EXECUTE_RELOAD,
                 SuggestionType.MOVE_LOCAL_DATA,
