@@ -2153,14 +2153,19 @@ class App(AppModel):
             self._watchdog_restart_failed_issue,
             suggestions=[SuggestionType.EXECUTE_START] if suggest_start else [],
         )
-        if not suggest_start and (
-            suggestion := self.sys_resolution.get_suggestion_if_present(
-                Suggestion(
-                    SuggestionType.EXECUTE_START,
-                    ContextType.ADDON,
-                    reference=self.slug,
+        if (
+            not suggest_start
+            and (
+                suggestion := self.sys_resolution.get_suggestion_if_present(
+                    Suggestion(
+                        SuggestionType.EXECUTE_START,
+                        ContextType.ADDON,
+                        reference=self.slug,
+                    )
                 )
             )
+            and self.sys_resolution.issues_for_suggestion(suggestion)
+            <= {self._watchdog_restart_failed_issue}
         ):
             self.sys_resolution.dismiss_suggestion(suggestion)
 
@@ -2253,7 +2258,7 @@ class App(AppModel):
                     "Watchdog cannot restart app %s until its options are fixed",
                     name,
                 )
-                self._create_watchdog_restart_failed_issue()
+                self._create_watchdog_restart_failed_issue(suggest_start=False)
                 return
             except AppsError as err:
                 _LOGGER.error("Watchdog restart of app %s failed!", name)

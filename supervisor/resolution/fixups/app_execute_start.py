@@ -41,7 +41,8 @@ class FixupAppExecuteStart(FixupBase):
         start_task = await app.start()
 
         # Wait for app start. If it ends up in error or unknown state it's not fixed.
-        # For watchdog restart failures, the app must finish started and not unhealthy.
+        # Watchdog repairs also fail on stopped/stopping/unhealthy, while allowing
+        # STARTUP since a slow healthcheck can outlast the startup wait.
         await start_task
         if app.state in {AppState.ERROR, AppState.UNKNOWN} or (
             (
@@ -52,7 +53,7 @@ class FixupAppExecuteStart(FixupBase):
                 is not None
             )
             and (
-                app.state != AppState.STARTED
+                app.state not in {AppState.STARTED, AppState.STARTUP}
                 or app.container_state == ContainerState.UNHEALTHY
             )
         ):

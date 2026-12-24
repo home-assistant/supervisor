@@ -37,6 +37,11 @@ EXECUTE_START_SUGGESTION = Suggestion(
             AppState.STARTED,
             id="watchdog_restart_failed_started",
         ),
+        pytest.param(
+            WATCHDOG_RESTART_FAILED_ISSUE,
+            AppState.STARTUP,
+            id="watchdog_restart_failed_startup",
+        ),
     ],
 )
 @pytest.mark.usefixtures("path_extern")
@@ -110,11 +115,6 @@ async def test_fixup_start_error(coresys: CoreSys, install_app_ssh: App, issue: 
             WATCHDOG_RESTART_FAILED_ISSUE,
             AppState.UNKNOWN,
             id="watchdog_restart_failed_unknown",
-        ),
-        pytest.param(
-            WATCHDOG_RESTART_FAILED_ISSUE,
-            AppState.STARTUP,
-            id="watchdog_restart_failed_startup",
         ),
         pytest.param(
             WATCHDOG_RESTART_FAILED_ISSUE,

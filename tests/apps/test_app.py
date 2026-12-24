@@ -815,13 +815,20 @@ async def test_watchdog_waits_for_app_job(
 
 
 @pytest.mark.parametrize(
-    ("error", "expected_starts", "expected_sleeps", "message"),
+    (
+        "error",
+        "expected_starts",
+        "expected_sleeps",
+        "message",
+        "expected_suggestions",
+    ),
     [
         pytest.param(
             AppConfigurationDeviceMissingError,
             WATCHDOG_MAX_ATTEMPTS,
             _ALL_BACKOFF_SLEEPS,
             f"device still missing after {WATCHDOG_MAX_ATTEMPTS} attempts",
+            [_WATCHDOG_START_SUGGESTION],
             id="device_missing",
         ),
         pytest.param(
@@ -829,6 +836,7 @@ async def test_watchdog_waits_for_app_job(
             1,
             [],
             "until its options are fixed",
+            [],
             id="invalid_options",
         ),
     ],
@@ -841,6 +849,7 @@ async def test_watchdog_configuration_error(
     expected_starts: int,
     expected_sleeps: list[Any],
     message: str,
+    expected_suggestions: list[Suggestion],
 ) -> None:
     """Test the watchdog only retries invalid options for a missing device."""
     with patch.object(DockerApp, "attach"):
@@ -875,13 +884,81 @@ async def test_watchdog_configuration_error(
     assert not [r for r in caplog.records if r.levelno >= logging.CRITICAL]
     assert message in caplog.text
     assert coresys.resolution.issues == [install_app_ssh.watchdog_restart_failed_issue]
-    assert coresys.resolution.suggestions == [
-        Suggestion(
-            SuggestionType.EXECUTE_START,
-            ContextType.ADDON,
-            reference=install_app_ssh.slug,
+    assert coresys.resolution.suggestions == expected_suggestions
+
+
+@pytest.mark.parametrize(
+    (
+        "error",
+        "initial_issue",
+        "initial_suggestions",
+        "expected_issues",
+        "expected_suggestions",
+    ),
+    [
+        pytest.param(
+            AppConfigurationInvalidError,
+            _WATCHDOG_FAILED_ISSUE,
+            [SuggestionType.EXECUTE_START],
+            [_WATCHDOG_FAILED_ISSUE],
+            [],
+            id="invalid_options_clears_stale_start",
+        ),
+        pytest.param(
+            AppConfigurationDeviceMissingError,
+            _WATCHDOG_FAILED_ISSUE,
+            [],
+            [_WATCHDOG_FAILED_ISSUE],
+            [_WATCHDOG_START_SUGGESTION],
+            id="device_missing_restores_start",
+        ),
+        pytest.param(
+            AppConfigurationInvalidError,
+            BOOT_FAIL_ISSUE,
+            [SuggestionType.EXECUTE_START],
+            [BOOT_FAIL_ISSUE, _WATCHDOG_FAILED_ISSUE],
+            [_WATCHDOG_START_SUGGESTION],
+            id="invalid_options_preserves_boot_fail_start",
+        ),
+    ],
+)
+async def test_watchdog_configuration_error_existing_issue_suggestions(
+    coresys: CoreSys,
+    install_app_ssh: App,
+    error: type[AppConfigurationInvalidError],
+    initial_issue: Issue,
+    initial_suggestions: list[SuggestionType],
+    expected_issues: list[Issue],
+    expected_suggestions: list[Suggestion],
+) -> None:
+    """Test configuration error updates or preserves shared execute_start suggestions."""
+    with patch.object(DockerApp, "attach"):
+        await install_app_ssh.load()
+
+    install_app_ssh.watchdog = True
+    install_app_ssh._manual_stop = False  # pylint: disable=protected-access
+    coresys.resolution.add_issue(initial_issue, suggestions=initial_suggestions)
+
+    with (
+        patch.object(
+            App,
+            "start",
+            side_effect=error(app=TEST_ADDON_SLUG, validation_error="invalid"),
+        ),
+        patch.object(DockerApp, "current_state", return_value=ContainerState.FAILED),
+        patch.object(DockerApp, "stop"),
+        patch("supervisor.apps.app.asyncio.sleep"),
+        patch("supervisor.apps.app.async_capture_exception"),
+    ):
+        await _fire_test_event(
+            coresys,
+            f"app_{TEST_ADDON_SLUG}",
+            ContainerState.FAILED,
+            exit_code=1,
         )
-    ]
+
+    assert coresys.resolution.issues == expected_issues
+    assert coresys.resolution.suggestions == expected_suggestions
 
 
 @pytest.mark.parametrize(
