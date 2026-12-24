@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import logging
@@ -20,6 +20,7 @@ from ..coresys import CoreSys, CoreSysAttributes
 from ..docker.const import ENV_CORE_API_SOCKET, ContainerState
 from ..docker.monitor import DockerContainerStateEvent
 from ..exceptions import (
+    DockerError,
     HomeAssistantAPIError,
     HomeAssistantAuthError,
     HomeAssistantWSConnectionError,
@@ -152,6 +153,15 @@ class HomeAssistantAPI(CoreSysAttributes):
         self._container = container
         self._core_connected = False
         await self.close()
+
+    async def _find_container(self) -> None:
+        """Look for the Core container if none is bound."""
+        if self._container or not self.supports_unix_socket:
+            return
+        # An attach or run can fail to inspect a container that does exist,
+        # every inspect binds it
+        with suppress(DockerError):
+            await self.sys_homeassistant.core.instance.current_state()
 
     @property
     def core_socket_path(self) -> Path | None:
@@ -349,6 +359,7 @@ class HomeAssistantAPI(CoreSysAttributes):
             if app and (app_session := self.session_for_app(app)):
                 session, url, use_unix_socket = app_session, APP_WS_URL, True
             else:
+                await self._find_container()
                 use_unix_socket = self.use_unix_socket
                 session, url = self.session, self.ws_url
         except HomeAssistantAPIError as err:
@@ -434,6 +445,7 @@ class HomeAssistantAPI(CoreSysAttributes):
         if app and (app_session := self.session_for_app(app)):
             session, base_url, use_token, as_app = app_session, APP_API_URL, False, True
         else:
+            await self._find_container()
             # Read once, the container can be removed while the request runs
             use_token = not self.use_unix_socket
             session, base_url, as_app = self.session, self.api_url, False

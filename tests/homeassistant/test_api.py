@@ -1,10 +1,13 @@
 """Test Home Assistant API."""
 
 from contextlib import asynccontextmanager
+from http import HTTPStatus
 from pathlib import Path, PurePath
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
+import aiodocker
+from aiodocker.containers import DockerContainer
 import aiohttp
 from awesomeversion import AwesomeVersion
 import pytest
@@ -690,6 +693,44 @@ async def test_make_request_does_not_inspect_container(coresys: CoreSys):
     is_running.assert_not_awaited()
 
 
+async def test_make_request_binds_unbound_container(
+    coresys: CoreSys, container: DockerContainer
+):
+    """Test a request looks for a Core container a failed attach missed."""
+    coresys.homeassistant.version = AwesomeVersion("2026.4.0")
+    api = coresys.homeassistant.api
+    container.show.return_value |= {
+        "Id": "abc123",
+        "Config": {"Env": [f"{SOCKET_ENV}/core/core.sock"]},
+    }
+
+    with patch.object(
+        aiohttp.ClientSession,
+        "request",
+        side_effect=lambda *_args, **_kwargs: MockResponse(status=200),
+    ):
+        try:
+            async with api.make_request("get", "api/test") as resp:
+                assert resp.status == 200
+        finally:
+            await api.close()
+
+    container.show.assert_awaited_once()
+    assert api.core_socket_path == coresys.config.path_run / "core" / "core.sock"
+
+
+async def test_make_request_without_container_inspect_fails(
+    coresys: CoreSys, container: DockerContainer
+):
+    """Test a request reports a missing Core container if the inspect fails."""
+    coresys.homeassistant.version = AwesomeVersion("2026.4.0")
+    container.show.side_effect = TimeoutError
+
+    with pytest.raises(HomeAssistantAPIError, match="Core container is not running"):
+        async with coresys.homeassistant.api.make_request("get", "api/test"):
+            pass
+
+
 @pytest.mark.parametrize(("events", "not_running"), CONTAINER_STATE_CASES)
 @pytest.mark.usefixtures("websession")
 async def test_make_request_connection_error(
@@ -861,14 +902,45 @@ async def test_make_request_unix_socket_401_raises(
 # --- connect_websocket ---
 
 
-async def test_connect_websocket_without_container(coresys: CoreSys):
+async def test_connect_websocket_without_container(
+    coresys: CoreSys, container: DockerContainer
+):
     """Test connect_websocket reports a missing Core container as connection error."""
     coresys.homeassistant.version = AwesomeVersion("2026.4.0")
+    container.show.side_effect = aiodocker.DockerError(
+        HTTPStatus.NOT_FOUND, {"message": "No such container"}
+    )
 
     with pytest.raises(
         HomeAssistantWSConnectionError, match="Core container is not running"
     ):
         await coresys.homeassistant.api.connect_websocket()
+
+
+async def test_connect_websocket_binds_unbound_container(
+    coresys: CoreSys, container: DockerContainer
+):
+    """Test connect_websocket looks for a Core container a failed attach missed."""
+    coresys.homeassistant.version = AwesomeVersion("2026.4.0")
+    api = coresys.homeassistant.api
+    container.show.return_value |= {
+        "Id": "abc123",
+        "Config": {"Env": [f"{SOCKET_ENV}/core/core.sock"]},
+    }
+    mock_ws_client = MagicMock()
+
+    with patch(
+        "supervisor.homeassistant.api.WSClient.connect",
+        new_callable=AsyncMock,
+        return_value=mock_ws_client,
+    ) as mock_connect:
+        try:
+            assert await api.connect_websocket() is mock_ws_client
+        finally:
+            await api.close()
+
+    mock_connect.assert_called_once()
+    assert api.core_socket_path == coresys.config.path_run / "core" / "core.sock"
 
 
 async def test_connect_websocket_unix(coresys: CoreSys):
