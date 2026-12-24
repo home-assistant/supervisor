@@ -33,6 +33,7 @@ from .const import (
     ATTR_ID,
     ATTR_IMAGE,
     ATTR_LAST_BOOT,
+    ATTR_LAST_BOOT_ID,
     ATTR_LOGGING,
     ATTR_MTU,
     ATTR_MULTICAST,
@@ -222,6 +223,7 @@ SCHEMA_SUPERVISOR_CONFIG = vol.All(
         {
             vol.Optional(ATTR_TIMEZONE): validate_timezone,
             vol.Optional(ATTR_LAST_BOOT): str,
+            vol.Optional(ATTR_LAST_BOOT_ID): str,
             vol.Optional(
                 ATTR_VERSION, default=AwesomeVersion(SUPERVISOR_VERSION)
             ): version_tag,

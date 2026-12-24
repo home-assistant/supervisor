@@ -1634,6 +1634,55 @@ async def test_watchdog_during_attach(
         assert start.call_count == restart_count
 
 
+@pytest.mark.parametrize(
+    ("boot_timedelta", "boot_id", "restart_count"),
+    [
+        pytest.param(timedelta(seconds=3), "a", 1, id="clock_stepped_since_boot"),
+        pytest.param(timedelta(), "b", 0, id="host_reboot_same_btime"),
+    ],
+)
+@pytest.mark.usefixtures("test_repository")
+async def test_watchdog_during_attach_boot_id(
+    coresys: CoreSys,
+    boot_timedelta: timedelta,
+    boot_id: str,
+    restart_count: int,
+):
+    """Test the boot ID, not the boot time, decides if the host rebooted."""
+    store = coresys.apps.store[TEST_ADDON_SLUG]
+    await coresys.apps.data.install(store)
+
+    done_task = asyncio.get_running_loop().create_future()
+    done_task.set_result(None)
+    with (
+        patch.object(App, "start", AsyncMock(return_value=done_task)) as start,
+        patch.object(HwHelper, "last_boot", return_value=utcnow()),
+        patch.object(HwHelper, "boot_id", return_value=boot_id),
+        patch.object(DockerApp, "attach"),
+        patch.object(DockerApp, "stop"),
+        patch.object(
+            DockerApp,
+            "current_state",
+            return_value=ContainerState.STOPPED,
+        ) as current_state,
+    ):
+        coresys.config.last_boot = (
+            await coresys.hardware.helper.last_boot() + boot_timedelta
+        )
+        coresys.config.last_boot_id = "a"
+        app = App(coresys, store.slug)
+        coresys.apps.local[app.slug] = app
+        app.watchdog = True
+
+        await app.load()
+        current_state.side_effect = [ContainerState.STOPPED, ContainerState.RUNNING]
+        await _fire_test_event(
+            coresys, f"app_{TEST_ADDON_SLUG}", ContainerState.STOPPED
+        )
+
+        assert start.call_count == restart_count
+
+
 @pytest.mark.usefixtures("install_app_ssh")
 async def test_install_update_fails_if_out_of_date(coresys: CoreSys):
     """Test install or update of app fails when supervisor or plugin is out of date."""

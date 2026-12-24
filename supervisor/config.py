@@ -18,6 +18,7 @@ from .const import (
     ATTR_FEATURE_FLAGS,
     ATTR_IMAGE,
     ATTR_LAST_BOOT,
+    ATTR_LAST_BOOT_ID,
     ATTR_LOGGING,
     ATTR_TIMEZONE,
     ATTR_VERSION,
@@ -233,6 +234,19 @@ class CoreConfig(FileConfiguration):
     def last_boot(self, value: datetime) -> None:
         """Set last boot datetime."""
         self._data[ATTR_LAST_BOOT] = value.isoformat()
+
+    @property
+    def last_boot_id(self) -> str | None:
+        """Return the kernel boot ID stored at the last startup."""
+        return self._data.get(ATTR_LAST_BOOT_ID)
+
+    @last_boot_id.setter
+    def last_boot_id(self, value: str | None) -> None:
+        """Set the kernel boot ID of the current boot, None if unknown."""
+        if value is None:
+            self._data.pop(ATTR_LAST_BOOT_ID, None)
+            return
+        self._data[ATTR_LAST_BOOT_ID] = value
 
     @property
     def path_supervisor(self) -> Path:

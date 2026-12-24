@@ -34,10 +34,10 @@ class CheckRebootRequired(CheckBase):
         from the previous Supervisor run and is only updated once startup
         completes.
         """
-        if not (last_boot := await self.sys_hardware.helper.last_boot()):
+        if not await self.sys_hardware.helper.last_boot():
             _LOGGER.warning("Can't determine last boot time, keeping issue")
             return True
-        return last_boot == self.sys_config.last_boot
+        return await self.sys_hardware.helper.is_same_boot()
 
     @property
     def issue(self) -> IssueType:

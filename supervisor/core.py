@@ -264,7 +264,7 @@ class Core(CoreSysAttributes):
             await self.sys_apps.boot(AppStartup.INITIALIZE)
 
             # HomeAssistant is already running, only Supervisor restarted
-            if await self.sys_hardware.helper.last_boot() == self.sys_config.last_boot:
+            if await self.sys_hardware.helper.is_same_boot():
                 _LOGGER.info("Detected Supervisor restart")
                 # Only update, rebuild and restore remove the Core container, so
                 # a missing one means the Supervisor restart interrupted one of
@@ -494,6 +494,7 @@ class Core(CoreSysAttributes):
             _LOGGER.error("Could not update last boot information!")
             return
         self.sys_config.last_boot = last_boot
+        self.sys_config.last_boot_id = await self.sys_hardware.helper.boot_id()
         await self.sys_config.save_data()
 
     async def _adjust_system_datetime(self) -> None:
