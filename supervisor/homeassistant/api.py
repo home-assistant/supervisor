@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import logging
@@ -20,6 +20,7 @@ from ..coresys import CoreSys, CoreSysAttributes
 from ..docker.const import ENV_CORE_API_SOCKET, ContainerState
 from ..docker.monitor import DockerContainerStateEvent
 from ..exceptions import (
+    DockerError,
     HomeAssistantAPIError,
     HomeAssistantAuthError,
     HomeAssistantWSConnectionError,
@@ -45,6 +46,9 @@ GET_CORE_STATE_MIN_VERSION: AwesomeVersion = AwesomeVersion("2023.8.0.dev2023072
 # First nightly after https://github.com/home-assistant/core/pull/176976
 # added the endpoint. Requesting it from a dev build without the endpoint
 # fails gracefully (404 -> None).
+# The Docker client itself only gives up after 15 minutes
+CONTAINER_LOOKUP_TIMEOUT = 10
+
 HTTP_CONFIG_MIN_VERSION: AwesomeVersion = AwesomeVersion("2026.8.0.dev202607280000")
 
 
@@ -79,6 +83,14 @@ class CoreHTTPConfig:
     server_host: list[str]
 
 
+@dataclass(frozen=True, slots=True)
+class CoreContainer:
+    """Core container Supervisor talks to."""
+
+    id: str
+    socket_path: Path | None
+
+
 class HomeAssistantAPI(CoreSysAttributes):
     """Home Assistant core object for handle it."""
 
@@ -90,6 +102,7 @@ class HomeAssistantAPI(CoreSysAttributes):
         self._access_token: str | None = None
         self._access_token_expires: datetime | None = None
         self._token_lock: asyncio.Lock = asyncio.Lock()
+        self._container: CoreContainer | None = None
         self._unix_session: aiohttp.ClientSession | None = None
         self._app_sessions: dict[str, aiohttp.ClientSession] = {}
         self._core_connected: bool = False
@@ -121,31 +134,53 @@ class HomeAssistantAPI(CoreSysAttributes):
             return self.sys_config.path_run / SOCKET_NAME_CORE
         return self.sys_config.path_run / relative
 
+    async def bind_container(self, metadata: dict[str, Any] | None) -> None:
+        """Set the Core container to talk to, None once it is removed.
+
+        Does nothing if that container is bound already. The socket path is
+        read from the container's SUPERVISOR_CORE_API_SOCKET env var, so it
+        matches how that container was started, even by an older Supervisor.
+        """
+        container: CoreContainer | None = None
+        if metadata:
+            socket_path: Path | None = None
+            for env in metadata.get("Config", {}).get("Env") or []:
+                name, _, value = env.partition("=")
+                if name == ENV_CORE_API_SOCKET:
+                    socket_path = self._supervisor_view_of_core_socket(value)
+            container = CoreContainer(metadata["Id"], socket_path)
+
+        if container == self._container:
+            return
+
+        self._container = container
+        self._core_connected = False
+        await self.close()
+
+    async def _find_container(self) -> None:
+        """Look for the Core container if none is bound."""
+        if self._container or not self.supports_unix_socket:
+            return
+        # An attach or run can fail to inspect a container that does exist,
+        # every inspect binds it
+        with suppress(DockerError, TimeoutError):
+            async with asyncio.timeout(CONTAINER_LOOKUP_TIMEOUT):
+                await self.sys_homeassistant.core.instance.current_state()
+
     @property
     def core_socket_path(self) -> Path | None:
-        """Return the running Core container's Unix socket path, None for TCP.
+        """Return the Core container's Unix socket path, None for TCP.
 
         Checks both version support and that the container was actually started
-        with the SUPERVISOR_CORE_API_SOCKET env var. The path is read from that
-        env var, so it always matches how the running container was started,
-        even when Core is still running with a container started by an older
-        Supervisor.
+        with the SUPERVISOR_CORE_API_SOCKET env var.
 
-        Raises HomeAssistantAPIError without container metadata, i.e. when no
-        Core container exists to connect to.
+        Raises HomeAssistantAPIError when no Core container exists to connect to.
         """
         if not self.supports_unix_socket:
             return None
-        instance = self.sys_homeassistant.core.instance
-        if not instance.attached:
-            raise HomeAssistantAPIError(
-                "Cannot determine Core connection mode: container metadata not available"
-            )
-        for env in instance.meta_config.get("Env", []):
-            name, _, value = env.partition("=")
-            if name == ENV_CORE_API_SOCKET:
-                return self._supervisor_view_of_core_socket(value)
-        return None
+        if not self._container:
+            raise HomeAssistantAPIError("Core container is not running")
+        return self._container.socket_path
 
     @property
     def core_used_supervisor_socket(self) -> bool:
@@ -162,10 +197,9 @@ class HomeAssistantAPI(CoreSysAttributes):
 
     @property
     def use_unix_socket(self) -> bool:
-        """Return True if the running Core container is configured for Unix socket.
+        """Return True if the Core container is configured for Unix socket.
 
-        Raises HomeAssistantAPIError without container metadata, i.e. when no
-        Core container exists to connect to.
+        Raises HomeAssistantAPIError when no Core container exists to connect to.
         """
         return self.core_socket_path is not None
 
@@ -209,8 +243,11 @@ class HomeAssistantAPI(CoreSysAttributes):
 
     async def _close_app_sessions(self) -> None:
         """Close the sessions forwarding apps' requests to Core."""
-        for slug in list(self._app_sessions):
-            await self.close_app_session(slug)
+        # Detach first, a request during the close would create a new session
+        sessions, self._app_sessions = self._app_sessions, {}
+        for session in sessions.values():
+            if not session.closed:
+                await session.close()
 
     @property
     def api_url(self) -> str:
@@ -243,17 +280,16 @@ class HomeAssistantAPI(CoreSysAttributes):
 
         self._core_connected = False
         self._core_used_supervisor_socket = False
-        if self._unix_session and not self._unix_session.closed:
-            await self._unix_session.close()
-            self._unix_session = None
         await self._close_app_sessions()
 
     async def close(self) -> None:
         """Close the Unix socket sessions."""
-        if self._unix_session and not self._unix_session.closed:
-            await self._unix_session.close()
-            self._unix_session = None
-        await self._close_app_sessions()
+        # Detach first, a request during the close would create a new session
+        session, self._unix_session = self._unix_session, None
+        app_sessions, self._app_sessions = self._app_sessions, {}
+        for old_session in (session, *app_sessions.values()):
+            if old_session and not old_session.closed:
+                await old_session.close()
 
     async def _ensure_access_token(self) -> None:
         """Ensure there is a valid access token.
@@ -326,24 +362,27 @@ class HomeAssistantAPI(CoreSysAttributes):
             HomeAssistantAPIError: On connection or auth failure.
 
         """
-        unix_session: aiohttp.ClientSession | None
-        if app and (app_session := self.session_for_app(app)):
-            unix_session, url = app_session, APP_WS_URL
-        elif self.use_unix_socket:
-            unix_session, url = self.session, self.ws_url
-        else:
-            unix_session, url = None, self.ws_url
+        # Read once, the container can be removed while connecting
+        try:
+            if app and (app_session := self.session_for_app(app)):
+                session, url, use_unix_socket = app_session, APP_WS_URL, True
+            else:
+                await self._find_container()
+                use_unix_socket = self.use_unix_socket
+                session, url = self.session, self.ws_url
+        except HomeAssistantAPIError as err:
+            raise HomeAssistantWSConnectionError(str(err)) from err
 
         try:
-            if unix_session:
-                return await WSClient.connect(unix_session, url)
+            if use_unix_socket:
+                return await WSClient.connect(session, url)
 
             for attempt in (1, 2):
                 try:
                     await self._ensure_access_token()
                     assert self._access_token
                     return await WSClient.connect_with_auth(
-                        self.session, url, self._access_token
+                        session, url, self._access_token
                     )
                 except HomeAssistantAuthError:
                     self._access_token = None
@@ -414,8 +453,10 @@ class HomeAssistantAPI(CoreSysAttributes):
         if app and (app_session := self.session_for_app(app)):
             session, base_url, use_token, as_app = app_session, APP_API_URL, False, True
         else:
-            session, base_url, as_app = self.session, self.api_url, False
+            await self._find_container()
+            # Read once, the container can be removed while the request runs
             use_token = not self.use_unix_socket
+            session, base_url, as_app = self.session, self.api_url, False
 
         # encoded=True makes yarl send the path byte-for-byte. Without it, yarl
         # would normalize percent-encoded unreserved characters (e.g. %5F -> _),

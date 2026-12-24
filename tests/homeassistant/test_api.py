@@ -1,9 +1,14 @@
 """Test Home Assistant API."""
 
+import asyncio
 from contextlib import asynccontextmanager
+from http import HTTPStatus
 from pathlib import Path, PurePath
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
+import aiodocker
+from aiodocker.containers import DockerContainer
 import aiohttp
 from awesomeversion import AwesomeVersion
 import pytest
@@ -104,6 +109,16 @@ async def test_get_config_api_error(coresys: CoreSys):
         await coresys.homeassistant.api.get_config()
 
 
+SOCKET_ENV = "SUPERVISOR_CORE_API_SOCKET=/run/supervisor"
+
+
+def core_container_metadata(
+    env: list[str], container_id: str = "abc123"
+) -> dict[str, Any]:
+    """Return inspect metadata of a Core container."""
+    return {"Id": container_id, "Config": {"Env": env}}
+
+
 # --- supports_unix_socket / use_unix_socket ---
 
 
@@ -159,21 +174,30 @@ async def test_core_socket_path(
 ):
     """Test Core socket path and use_unix_socket based on version and container env."""
     coresys.homeassistant.version = AwesomeVersion(version)
-    # pylint: disable-next=protected-access
-    coresys.homeassistant.core.instance._meta = {"Config": {"Env": env}}
+    await coresys.homeassistant.api.bind_container(core_container_metadata(env))
     assert coresys.homeassistant.api.core_socket_path == (
         expected and coresys.config.path_run / expected
     )
     assert coresys.homeassistant.api.use_unix_socket is (expected is not None)
 
 
+async def test_core_socket_path_without_container(coresys: CoreSys):
+    """Test there is no connection mode once the Core container is removed."""
+    api = coresys.homeassistant.api
+    coresys.homeassistant.version = AwesomeVersion("2026.4.0")
+    await api.bind_container(core_container_metadata([f"{SOCKET_ENV}/core.sock"]))
+    await api.bind_container(None)
+
+    with pytest.raises(HomeAssistantAPIError, match="Core container is not running"):
+        _ = api.use_unix_socket
+
+
 async def test_unix_session_uses_core_socket_path(coresys: CoreSys):
     """Test the Unix session connects to the path from the Core container env."""
     coresys.homeassistant.version = AwesomeVersion("2026.4.0")
-    # pylint: disable-next=protected-access
-    coresys.homeassistant.core.instance._meta = {
-        "Config": {"Env": ["SUPERVISOR_CORE_API_SOCKET=/run/supervisor/core/core.sock"]}
-    }
+    await coresys.homeassistant.api.bind_container(
+        core_container_metadata([f"{SOCKET_ENV}/core/core.sock"])
+    )
     session = coresys.homeassistant.api.session
     try:
         assert isinstance(session.connector, aiohttp.UnixConnector)
@@ -188,6 +212,70 @@ async def test_unix_session_uses_core_socket_path(coresys: CoreSys):
         assert session._max_line_size == WEBSESSION_MAX_HEADER_SIZE
     finally:
         await coresys.homeassistant.api.close()
+
+
+async def test_unix_session_follows_replaced_container(coresys: CoreSys):
+    """Test a new Core container with another socket path gets a new session."""
+    api = coresys.homeassistant.api
+    coresys.homeassistant.version = AwesomeVersion("2026.4.0")
+    await api.bind_container(
+        core_container_metadata([f"{SOCKET_ENV}/core.sock"], container_id="old")
+    )
+    old_session = api.session
+
+    await api.bind_container(
+        core_container_metadata([f"{SOCKET_ENV}/core/core.sock"], container_id="new")
+    )
+    try:
+        assert old_session.closed
+        assert api.session.connector.path == str(
+            coresys.config.path_run / "core" / "core.sock"
+        )
+    finally:
+        await api.close()
+
+
+async def test_unix_session_requested_during_close(coresys: CoreSys):
+    """Test a session requested while the old one closes stays tracked."""
+    api = coresys.homeassistant.api
+    coresys.homeassistant.version = AwesomeVersion("2026.4.0")
+    await api.bind_container(
+        core_container_metadata([f"{SOCKET_ENV}/core.sock"], container_id="old")
+    )
+    old_session = api.session
+    close_old_session = old_session.close
+    sessions: list[aiohttp.ClientSession] = []
+
+    async def close_with_concurrent_request() -> None:
+        await close_old_session()
+        sessions.append(api.session)
+
+    with patch.object(old_session, "close", side_effect=close_with_concurrent_request):
+        await api.bind_container(
+            core_container_metadata(
+                [f"{SOCKET_ENV}/core/core.sock"], container_id="new"
+            )
+        )
+
+    assert api.session is sessions[0]
+    await api.close()
+    assert sessions[0].closed
+
+
+async def test_unix_session_kept_for_same_container(coresys: CoreSys):
+    """Test attaching the bound Core container again keeps its session."""
+    api = coresys.homeassistant.api
+    coresys.homeassistant.version = AwesomeVersion("2026.4.0")
+    metadata = core_container_metadata([f"{SOCKET_ENV}/core/core.sock"])
+    await api.bind_container(metadata)
+    session = api.session
+
+    await api.bind_container(metadata)
+    try:
+        assert api.session is session
+        assert not session.closed
+    finally:
+        await api.close()
 
 
 # --- api_url / ws_url ---
@@ -344,6 +432,16 @@ async def test_core_used_supervisor_socket_reset(
     )
 
     assert api.core_used_supervisor_socket is expected
+
+
+async def test_bind_container_keeps_core_used_supervisor_socket(coresys: CoreSys):
+    """Test binding keeps socket use Core showed before its container was bound."""
+    api = coresys.homeassistant.api
+    api.core_used_supervisor_socket = True
+
+    await api.bind_container(core_container_metadata([]))
+
+    assert api.core_used_supervisor_socket is True
 
 
 # --- get_api_state / check_api_state ---
@@ -596,6 +694,54 @@ async def test_make_request_does_not_inspect_container(coresys: CoreSys):
     is_running.assert_not_awaited()
 
 
+async def test_make_request_binds_unbound_container(
+    coresys: CoreSys, container: DockerContainer
+):
+    """Test a request looks for a Core container a failed attach missed."""
+    coresys.homeassistant.version = AwesomeVersion("2026.4.0")
+    api = coresys.homeassistant.api
+    container.show.return_value |= {
+        "Id": "abc123",
+        "Config": {"Env": [f"{SOCKET_ENV}/core/core.sock"]},
+    }
+
+    with patch.object(
+        aiohttp.ClientSession,
+        "request",
+        side_effect=lambda *_args, **_kwargs: MockResponse(status=200),
+    ):
+        try:
+            async with api.make_request("get", "api/test") as resp:
+                assert resp.status == 200
+        finally:
+            await api.close()
+
+    container.show.assert_awaited_once()
+    assert api.core_socket_path == coresys.config.path_run / "core" / "core.sock"
+
+
+@pytest.mark.parametrize(
+    "inspect",
+    [
+        pytest.param(TimeoutError, id="fails"),
+        pytest.param(asyncio.Event().wait, id="stalls"),
+    ],
+)
+async def test_make_request_without_container_inspect_fails(
+    coresys: CoreSys, container: DockerContainer, inspect: Any
+):
+    """Test a request reports a missing Core container if the inspect fails."""
+    coresys.homeassistant.version = AwesomeVersion("2026.4.0")
+    container.show.side_effect = inspect
+
+    with (
+        patch("supervisor.homeassistant.api.CONTAINER_LOOKUP_TIMEOUT", 0.01),
+        pytest.raises(HomeAssistantAPIError, match="Core container is not running"),
+    ):
+        async with coresys.homeassistant.api.make_request("get", "api/test"):
+            pass
+
+
 @pytest.mark.parametrize(("events", "not_running"), CONTAINER_STATE_CASES)
 @pytest.mark.usefixtures("websession")
 async def test_make_request_connection_error(
@@ -765,6 +911,47 @@ async def test_make_request_unix_socket_401_raises(
 
 
 # --- connect_websocket ---
+
+
+async def test_connect_websocket_without_container(
+    coresys: CoreSys, container: DockerContainer
+):
+    """Test connect_websocket reports a missing Core container as connection error."""
+    coresys.homeassistant.version = AwesomeVersion("2026.4.0")
+    container.show.side_effect = aiodocker.DockerError(
+        HTTPStatus.NOT_FOUND, {"message": "No such container"}
+    )
+
+    with pytest.raises(
+        HomeAssistantWSConnectionError, match="Core container is not running"
+    ):
+        await coresys.homeassistant.api.connect_websocket()
+
+
+async def test_connect_websocket_binds_unbound_container(
+    coresys: CoreSys, container: DockerContainer
+):
+    """Test connect_websocket looks for a Core container a failed attach missed."""
+    coresys.homeassistant.version = AwesomeVersion("2026.4.0")
+    api = coresys.homeassistant.api
+    container.show.return_value |= {
+        "Id": "abc123",
+        "Config": {"Env": [f"{SOCKET_ENV}/core/core.sock"]},
+    }
+    mock_ws_client = MagicMock()
+
+    with patch(
+        "supervisor.homeassistant.api.WSClient.connect",
+        new_callable=AsyncMock,
+        return_value=mock_ws_client,
+    ) as mock_connect:
+        try:
+            assert await api.connect_websocket() is mock_ws_client
+        finally:
+            await api.close()
+
+    mock_connect.assert_called_once()
+    assert api.core_socket_path == coresys.config.path_run / "core" / "core.sock"
 
 
 async def test_connect_websocket_unix(coresys: CoreSys):
@@ -952,6 +1139,40 @@ async def test_session_for_app(
             await api.close()
 
     assert session.closed
+
+
+@pytest.mark.usefixtures("tmp_run_dir")
+async def test_app_session_requested_during_close(
+    coresys: CoreSys, install_app_ssh: App
+):
+    """Test an app session requested while the sessions close stays tracked."""
+    coresys.homeassistant.version = AwesomeVersion("2027.1.0")
+    api = coresys.homeassistant.api
+    await api.bind_container(core_container_metadata([f"{SOCKET_ENV}/core.sock"]))
+    unix_session = api.session
+    close_unix_session = unix_session.close
+    sessions: list[aiohttp.ClientSession | None] = []
+
+    async def close_with_concurrent_request() -> None:
+        await close_unix_session()
+        sessions.append(api.session_for_app(install_app_ssh))
+
+    with (
+        patch(
+            "supervisor.homeassistant.const.CORE_APP_SOCKET_MIN_VERSION",
+            AwesomeVersion("2027.1.0"),
+        ),
+        patch.object(unix_session, "close", side_effect=close_with_concurrent_request),
+    ):
+        old_session = api.session_for_app(install_app_ssh)
+        await api.bind_container(None)
+        new_session = api.session_for_app(install_app_ssh)
+
+    assert old_session.closed
+    assert new_session is sessions[0]
+    assert not new_session.closed
+    await api.close()
+    assert new_session.closed
 
 
 @pytest.mark.parametrize(
