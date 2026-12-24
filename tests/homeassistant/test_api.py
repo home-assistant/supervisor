@@ -1130,6 +1130,40 @@ async def test_session_for_app(
     assert session.closed
 
 
+@pytest.mark.usefixtures("tmp_run_dir")
+async def test_app_session_requested_during_close(
+    coresys: CoreSys, install_app_ssh: App
+):
+    """Test an app session requested while the sessions close stays tracked."""
+    coresys.homeassistant.version = AwesomeVersion("2027.1.0")
+    api = coresys.homeassistant.api
+    await api.bind_container(core_container_metadata([f"{SOCKET_ENV}/core.sock"]))
+    unix_session = api.session
+    close_unix_session = unix_session.close
+    sessions: list[aiohttp.ClientSession | None] = []
+
+    async def close_with_concurrent_request() -> None:
+        await close_unix_session()
+        sessions.append(api.session_for_app(install_app_ssh))
+
+    with (
+        patch(
+            "supervisor.homeassistant.const.CORE_APP_SOCKET_MIN_VERSION",
+            AwesomeVersion("2027.1.0"),
+        ),
+        patch.object(unix_session, "close", side_effect=close_with_concurrent_request),
+    ):
+        old_session = api.session_for_app(install_app_ssh)
+        await api.bind_container(None)
+        new_session = api.session_for_app(install_app_ssh)
+
+    assert old_session.closed
+    assert new_session is sessions[0]
+    assert not new_session.closed
+    await api.close()
+    assert new_session.closed
+
+
 @pytest.mark.parametrize(
     ("state", "closed"),
     [

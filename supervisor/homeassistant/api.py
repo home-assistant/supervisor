@@ -239,8 +239,11 @@ class HomeAssistantAPI(CoreSysAttributes):
 
     async def _close_app_sessions(self) -> None:
         """Close the sessions forwarding apps' requests to Core."""
-        for slug in list(self._app_sessions):
-            await self.close_app_session(slug)
+        # Detach first, a request during the close would create a new session
+        sessions, self._app_sessions = self._app_sessions, {}
+        for session in sessions.values():
+            if not session.closed:
+                await session.close()
 
     @property
     def api_url(self) -> str:
@@ -279,9 +282,10 @@ class HomeAssistantAPI(CoreSysAttributes):
         """Close the Unix socket sessions."""
         # Detach first, a request during the close would create a new session
         session, self._unix_session = self._unix_session, None
-        if session and not session.closed:
-            await session.close()
-        await self._close_app_sessions()
+        app_sessions, self._app_sessions = self._app_sessions, {}
+        for old_session in (session, *app_sessions.values()):
+            if old_session and not old_session.closed:
+                await old_session.close()
 
     async def _ensure_access_token(self) -> None:
         """Ensure there is a valid access token.
