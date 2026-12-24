@@ -48,6 +48,7 @@ from ..const import (
     ATTR_SSID,
     ATTR_STATE,
     ATTR_SUPERVISOR_INTERNET,
+    ATTR_SUPERVISOR_MANAGED,
     ATTR_TYPE,
     ATTR_VLAN,
     ATTR_WIFI,
@@ -87,10 +88,18 @@ _CLIENT_LIBRARY_LEGACY_WIFI_AUTH = frozenset(
     {AuthMethod.OPEN, AuthMethod.WEP, AuthMethod.WPA_PSK}
 )
 
+_VALIDATE_METHOD = vol.All(
+    vol.Coerce(InterfaceMethod),
+    vol.In(
+        [InterfaceMethod.AUTO, InterfaceMethod.STATIC, InterfaceMethod.DISABLED],
+        msg=f"{ATTR_METHOD} unsupported is read-only and cannot be set",
+    ),
+)
+
 _SCHEMA_IPV4_CONFIG = vol.Schema(
     {
         vol.Optional(ATTR_ADDRESS): [vol.Coerce(IPv4Interface)],
-        vol.Optional(ATTR_METHOD): vol.Coerce(InterfaceMethod),
+        vol.Optional(ATTR_METHOD): _VALIDATE_METHOD,
         vol.Optional(ATTR_GATEWAY): vol.Coerce(IPv4Address),
         vol.Optional(ATTR_ROUTE_METRIC): vol.Coerce(int),
         vol.Optional(ATTR_NAMESERVERS): [vol.Coerce(IPv4Address)],
@@ -100,7 +109,7 @@ _SCHEMA_IPV4_CONFIG = vol.Schema(
 _SCHEMA_IPV6_CONFIG = vol.Schema(
     {
         vol.Optional(ATTR_ADDRESS): [vol.Coerce(IPv6Interface)],
-        vol.Optional(ATTR_METHOD): vol.Coerce(InterfaceMethod),
+        vol.Optional(ATTR_METHOD): _VALIDATE_METHOD,
         vol.Optional(ATTR_ADDR_GEN_MODE): vol.Coerce(InterfaceAddrGenMode),
         vol.Optional(ATTR_IP6_PRIVACY): vol.Coerce(InterfaceIp6Privacy),
         vol.Optional(ATTR_GATEWAY): vol.Coerce(IPv6Address),
@@ -166,11 +175,6 @@ def _validate_ip_config_v2(schema_key: str):
 def _validate_wifi_config_v2(config: dict[str, Any]) -> dict[str, Any]:
     """Reject a psk supplied without a matching auth method."""
     if config[ATTR_AUTH] == AuthMethod.UNSUPPORTED:
-        # Read-only value reported for a stored profile whose auth method
-        # Supervisor doesn't understand (see `AuthMethod.UNSUPPORTED`) - not
-        # something a client can meaningfully (re)create; such an interface
-        # must either supply a supported auth method or omit `wifi` entirely
-        # to leave the existing profile untouched (see `update_config()`).
         raise vol.Invalid(f"{ATTR_AUTH} unsupported is read-only and cannot be set")
     if config.get(ATTR_PSK) and config[ATTR_AUTH] not in PSK_AUTH_METHODS:
         raise vol.Invalid(
@@ -208,7 +212,7 @@ def _require_psk_for_wpa_psk(
 _SCHEMA_IPV4_CONFIG_V2 = vol.All(
     vol.Schema(
         {
-            vol.Required(ATTR_METHOD): vol.Coerce(InterfaceMethod),
+            vol.Required(ATTR_METHOD): _VALIDATE_METHOD,
             vol.Optional(ATTR_ADDRESSES, default=list): [vol.Coerce(IPv4Interface)],
             vol.Optional(ATTR_GATEWAY): vol.Any(vol.Coerce(IPv4Address), None),
             vol.Optional(ATTR_ROUTE_METRIC): vol.Any(vol.Coerce(int), None),
@@ -221,7 +225,7 @@ _SCHEMA_IPV4_CONFIG_V2 = vol.All(
 _SCHEMA_IPV6_CONFIG_V2 = vol.All(
     vol.Schema(
         {
-            vol.Required(ATTR_METHOD): vol.Coerce(InterfaceMethod),
+            vol.Required(ATTR_METHOD): _VALIDATE_METHOD,
             vol.Optional(ATTR_ADDR_GEN_MODE): vol.Coerce(InterfaceAddrGenMode),
             vol.Optional(ATTR_IP6_PRIVACY): vol.Coerce(InterfaceIp6Privacy),
             vol.Optional(ATTR_ADDRESSES, default=list): [vol.Coerce(IPv6Interface)],
@@ -265,10 +269,17 @@ SCHEMA_CONFIG_V2 = vol.Schema(
 VALIDATE_VLAN_ID = vol.All(vol.Coerce(int), vol.Range(min=0, max=4094))
 
 
+def _method_v1(method: InterfaceMethod) -> InterfaceMethod:
+    """Return a method as v1 reported it, which predates unsupported methods."""
+    if method == InterfaceMethod.UNSUPPORTED:
+        return InterfaceMethod.DISABLED
+    return method
+
+
 def ip4config_struct(config: IpConfig, setting: IpSetting) -> dict[str, Any]:
     """Return a dict with information about IPv4 configuration."""
     return {
-        ATTR_METHOD: setting.method,
+        ATTR_METHOD: _method_v1(setting.method),
         ATTR_ADDRESS: [address.with_prefixlen for address in config.address],
         ATTR_NAMESERVERS: [str(address) for address in config.nameservers],
         ATTR_GATEWAY: str(config.gateway) if config.gateway else None,
@@ -280,7 +291,7 @@ def ip4config_struct(config: IpConfig, setting: IpSetting) -> dict[str, Any]:
 def ip6config_struct(config: IpConfig, setting: Ip6Setting) -> dict[str, Any]:
     """Return a dict with information about IPv6 configuration."""
     return {
-        ATTR_METHOD: setting.method,
+        ATTR_METHOD: _method_v1(setting.method),
         ATTR_ADDR_GEN_MODE: setting.addr_gen_mode,
         ATTR_IP6_PRIVACY: setting.ip6_privacy,
         ATTR_ADDRESS: [address.with_prefixlen for address in config.address],
@@ -385,9 +396,10 @@ def interface_config_struct(resolved: ResolvedInterface) -> dict[str, Any] | Non
 
     Returns `None` if no stored connection profile could be resolved for the
     interface at all (as opposed to v1, which always returns a dummy
-    `disabled`/empty config in that case).
+    `disabled`/empty config in that case), or if the profile isn't
+    Supervisor managed, since its config couldn't be written back.
     """
-    if not resolved.has_profile:
+    if not resolved.has_profile or not resolved.interface.supervisor_managed:
         return None
 
     interface = resolved.interface
@@ -447,6 +459,10 @@ def interface_struct(resolved: ResolvedInterface) -> dict[str, Any]:
         ATTR_MAC: interface.mac,
         ATTR_PATH: interface.path,
         ATTR_PRIMARY: interface.primary,
+        # Without a profile Supervisor can create one
+        ATTR_SUPERVISOR_MANAGED: (
+            not resolved.has_profile or interface.supervisor_managed
+        ),
         ATTR_STATE: interface_state_struct(interface),
         ATTR_CONFIG: interface_config_struct(resolved),
     }
@@ -588,16 +604,7 @@ class APINetwork(CoreSysAttributes):
                 "it cannot be replaced with a disabled one"
             )
 
-        if (
-            interface.type == InterfaceType.WIRELESS
-            and body.get(ATTR_WIFI) is None
-            and not (interface.wifi and interface.wifi.auth == AuthMethod.UNSUPPORTED)
-        ):
-            # Omitting `wifi` is also allowed (in addition to the type check
-            # below) when the existing stored profile's auth method isn't
-            # one we understand (see `AuthMethod.UNSUPPORTED`) - the only way
-            # to change unrelated settings (e.g. `mdns`) without being forced
-            # to overwrite a working security section we can't reconstruct.
+        if interface.type == InterfaceType.WIRELESS and body.get(ATTR_WIFI) is None:
             raise APIError(
                 f"Interface {interface.name} is wireless and requires a wifi configuration"
             )

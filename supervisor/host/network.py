@@ -230,6 +230,7 @@ class NetworkManager(CoreSysAttributes):
             interface
             for interface in interfaces
             if interface.enabled
+            and interface.supervisor_managed
             and (
                 interface.ipv4setting.method != InterfaceMethod.DISABLED
                 or interface.ipv6setting.method != InterfaceMethod.DISABLED

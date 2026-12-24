@@ -277,11 +277,6 @@ async def test_load_outdated_settings_reapplies(
             AuthMethod.SAE,
             id="sae",
         ),
-        pytest.param(
-            {"802-11-wireless-security": {"key-mgmt": Variant("s", "wpa-eap")}},
-            AuthMethod.UNSUPPORTED,
-            id="unsupported",
-        ),
     ],
 )
 async def test_load_wifi_profile_keeps_security(
@@ -323,6 +318,65 @@ async def test_load_wifi_profile_keeps_security(
         0,
     ) in device_wlan0_service.Reapply.calls
     assert network_manager_service.ActivateConnection.calls == []
+
+
+async def test_load_skips_wifi_profile_not_supervisor_managed(
+    coresys: CoreSys,
+    network_manager_service: NetworkManagerService,
+    device_wlan0_service: DeviceService,
+    active_wifi_settings_service: ConnectionSettingsService,
+):
+    """Test load leaves a wifi profile alone whose auth Supervisor can't write."""
+    active_wifi_settings_service.settings |= {
+        "802-11-wireless-security": {"key-mgmt": Variant("s", "wpa-eap")}
+    }
+    await coresys.dbus.network.get("wlan0").update()
+    network_manager_service.ActivateConnection.calls.clear()
+    device_wlan0_service.Reapply.calls.clear()
+    active_wifi_settings_service.Update.calls.clear()
+
+    await coresys.host.network.load()
+
+    # The calls of all profiles are tracked together, pick the wifi one
+    wifi_updates = [
+        settings
+        for (settings,) in active_wifi_settings_service.Update.calls
+        if settings["connection"]["type"].value == "802-11-wireless"
+    ]
+    assert wifi_updates == []
+    assert (
+        "/org/freedesktop/NetworkManager/Devices/3",
+        {},
+        0,
+        0,
+    ) not in device_wlan0_service.Reapply.calls
+    assert network_manager_service.ActivateConnection.calls == []
+
+
+async def test_load_skips_profile_not_supervisor_managed(
+    coresys: CoreSys,
+    network_manager_service: NetworkManagerService,
+    connection_settings_service: ConnectionSettingsService,
+    device_eth0_service: DeviceService,
+):
+    """Test load leaves a profile alone that Supervisor can't write back."""
+    await coresys.host.network.load()
+    network_manager_service.ActivateConnection.calls.clear()
+    device_eth0_service.Reapply.calls.clear()
+
+    # Outdated, so it would be reapplied if Supervisor managed it
+    connection_settings_service.settings["connection"]["id"] = Variant(
+        "s", "Wired connection 1"
+    )
+    connection_settings_service.settings["ipv4"]["method"] = Variant("s", "shared")
+    await coresys.dbus.network.get("eth0").settings.reload()
+
+    await coresys.host.network.load()
+    assert device_eth0_service.Reapply.calls == []
+    assert network_manager_service.ActivateConnection.calls == []
+    assert connection_settings_service.settings["ipv4"]["method"] == Variant(
+        "s", "shared"
+    )
 
 
 def _import_profile(service: ConnectionSettingsService, *, marked: bool) -> None:
