@@ -261,3 +261,35 @@ async def test_range_header_reparse(
             params={},
             timeout=None,
         )
+
+
+async def test_count_log_lines(journald_gateway: MagicMock, coresys: CoreSys):
+    """Test counting recent log lines per syslog identifier and source."""
+    entries = [
+        ("app_local_ssh", "logtest line 1"),
+        ("app_local_ssh", "logtest line 2"),
+        (
+            "homeassistant",
+            "2026-12-15 16:23:40.239+00:00 WARNING (MainThread) [homeassistant.components.zha.core] Device left",
+        ),
+        ("kernel", "eth0: link up"),
+    ]
+    journald_gateway.content.feed_data(
+        "".join(
+            f"SYSLOG_IDENTIFIER={identifier}\nMESSAGE={message}\n\n"
+            for identifier, message in entries
+        ).encode("utf-8")
+    )
+    journald_gateway.content.feed_eof()
+
+    with patch("supervisor.host.logs.time.time", return_value=1797350400):
+        counts = await coresys.host.logs.count_log_lines(600)
+
+    assert counts == {
+        ("app_local_ssh", None): 2,
+        ("homeassistant", "zha"): 1,
+        ("kernel", None): 1,
+    }
+    headers = journald_gateway.get.call_args.kwargs["headers"]
+    assert headers["Range"] == "realtime=1797349800:1797350400"
+    assert headers["Accept"] == "application/vnd.fdo.journal"
