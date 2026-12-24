@@ -761,6 +761,21 @@ async def test_update_last_boot_stores_boot_id(coresys: CoreSys):
     assert coresys.config.last_boot_id == "9f1c2b6e-0c1d-4d2a-8f5e-3b7a1e2d4c5f"
 
 
+async def test_update_last_boot_clears_boot_id_when_unknown(coresys: CoreSys):
+    """A boot ID from an earlier boot isn't kept next to the new boot time."""
+    coresys.config.last_boot_id = "9f1c2b6e-0c1d-4d2a-8f5e-3b7a1e2d4c5f"
+    boot_time = utcnow()
+    with (
+        patch.object(HwHelper, "last_boot", return_value=boot_time),
+        patch.object(HwHelper, "boot_id", return_value=None),
+        patch.object(coresys.config, "save_data", new=AsyncMock()),
+    ):
+        await coresys.core._update_last_boot()  # pylint: disable=protected-access
+
+    assert coresys.config.last_boot == boot_time
+    assert coresys.config.last_boot_id is None
+
+
 @pytest.mark.usefixtures("core_start_base_mocks")
 async def test_start_after_supervisor_restart_releases_port_before_core_start(
     coresys: CoreSys,

@@ -241,8 +241,11 @@ class CoreConfig(FileConfiguration):
         return self._data.get(ATTR_LAST_BOOT_ID)
 
     @last_boot_id.setter
-    def last_boot_id(self, value: str) -> None:
-        """Set the kernel boot ID of the current boot."""
+    def last_boot_id(self, value: str | None) -> None:
+        """Set the kernel boot ID of the current boot, None if unknown."""
+        if value is None:
+            self._data.pop(ATTR_LAST_BOOT_ID, None)
+            return
         self._data[ATTR_LAST_BOOT_ID] = value
 
     @property

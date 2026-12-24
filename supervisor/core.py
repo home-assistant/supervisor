@@ -494,8 +494,7 @@ class Core(CoreSysAttributes):
             _LOGGER.error("Could not update last boot information!")
             return
         self.sys_config.last_boot = last_boot
-        if boot_id := await self.sys_hardware.helper.boot_id():
-            self.sys_config.last_boot_id = boot_id
+        self.sys_config.last_boot_id = await self.sys_hardware.helper.boot_id()
         await self.sys_config.save_data()
 
     async def _adjust_system_datetime(self) -> None:
