@@ -118,7 +118,7 @@ from ..jobs import SupervisorJob
 from ..jobs.const import JobConcurrency, JobThrottle
 from ..jobs.decorator import Job
 from ..resolution.const import ContextType, IssueType, SuggestionType
-from ..resolution.data import Issue
+from ..resolution.data import Issue, Suggestion
 from ..store.app import AppStore
 from ..utils import check_port
 from ..utils.apparmor import adjust_profile
@@ -187,6 +187,14 @@ _RUNNING_CONTAINER_STATES = frozenset(
     }
 )
 
+_WATCHDOG_OK_STATES = frozenset(
+    {
+        ContainerState.RUNNING,
+        ContainerState.HEALTHY,
+        ContainerState.STARTING,
+    }
+)
+
 
 class App(AppModel):
     """Hold data for app inside Supervisor."""
@@ -224,6 +232,9 @@ class App(AppModel):
         self._device_access_missing_issue = Issue(
             IssueType.DEVICE_ACCESS_MISSING, ContextType.ADDON, reference=self.slug
         )
+        self._watchdog_restart_failed_issue = Issue(
+            IssueType.WATCHDOG_RESTART_FAILED, ContextType.ADDON, reference=self.slug
+        )
 
     def __repr__(self) -> str:
         """Return internal representation."""
@@ -240,6 +251,11 @@ class App(AppModel):
         return self._device_access_missing_issue
 
     @property
+    def watchdog_restart_failed_issue(self) -> Issue:
+        """Get issue used if watchdog failed to restart app."""
+        return self._watchdog_restart_failed_issue
+
+    @property
     def state(self) -> AppState:
         """Return current state of the app."""
         return self._state
@@ -248,6 +264,11 @@ class App(AppModel):
     def raw_state(self) -> AppState:
         """Return app state from docker signals alone, never STOPPING."""
         return self._raw_state
+
+    @property
+    def container_state(self) -> ContainerState | None:
+        """Return last observed container state of the app."""
+        return self._container_state
 
     def _derive_state(self, operation_error: bool) -> AppState:
         """Derive the app state from the cached docker signals.
@@ -336,6 +357,14 @@ class App(AppModel):
                 )
             ):
                 self.sys_resolution.dismiss_issue(access_issue)
+
+        # Also dismiss on UNHEALTHY -> HEALTHY, where AppState stays STARTED
+        if (
+            new_state == AppState.STARTED
+            and self._container_state != ContainerState.UNHEALTHY
+            and (new_state != old_state or container_state == ContainerState.HEALTHY)
+        ):
+            self._dismiss_watchdog_restart_failed_issue()
 
         if self.sys_config.feature_flags.get(
             FeatureFlag.SUPERVISOR_WEBSOCKET_V2_API, False
@@ -736,6 +765,8 @@ class App(AppModel):
             )
         else:
             self.persist[ATTR_WATCHDOG] = value
+            if not value:
+                self._dismiss_watchdog_restart_failed_issue()
 
     @property
     def system_managed(self) -> bool:
@@ -1329,6 +1360,7 @@ class App(AppModel):
 
         # Remove from app manager
         self.sys_apps.local.pop(self.slug)
+        self._dismiss_watchdog_restart_failed_issue()
         await self.sys_apps.data.uninstall(self)
         self.sys_apps.check_core_sockets_changed()
         await self.sys_run_in_executor(
@@ -1690,7 +1722,7 @@ class App(AppModel):
         on_condition=AppsJobError,
         concurrency=JobConcurrency.GROUP_REJECT,
     )
-    async def stop(self) -> None:
+    async def stop(self, *, dismiss_watchdog_issue: bool = False) -> None:
         """Stop app."""
         self._manual_stop = True
         try:
@@ -1699,6 +1731,8 @@ class App(AppModel):
             _LOGGER.error("Could not stop container for app %s: %s", self.slug, err)
             self._update_state(operation_error=True)
             raise AppUnknownError(app=self.slug) from err
+        if dismiss_watchdog_issue:
+            self._dismiss_watchdog_restart_failed_issue()
 
     @Job(
         name=AppOperation.RESTARTING.job_name,
@@ -2019,6 +2053,8 @@ class App(AppModel):
             await self.sys_apps.data.restore(
                 self.slug, data[ATTR_USER], data[ATTR_SYSTEM], restore_image
             )
+            if not self.watchdog or data[ATTR_STATE] != AppState.STARTED:
+                self._dismiss_watchdog_restart_failed_issue()
 
             # Stop it first if its running
             if await self.instance.is_running():
@@ -2105,6 +2141,48 @@ class App(AppModel):
         _LOGGER.info("Finished restore for app %s", self.slug)
         return wait_for_start
 
+    def _watchdog_wanted(self) -> bool:
+        """Return True if watchdog should still manage this app."""
+        # Check uninstall first; the other checks read the app's stored data.
+        return (
+            self.sys_apps.get_local_only(self.slug) is self
+            and self.watchdog
+            and not self._manual_stop
+        )
+
+    def _create_watchdog_restart_failed_issue(
+        self, *, suggest_start: bool = True
+    ) -> None:
+        """Create issue when watchdog stops trying to restart app."""
+        if not self._watchdog_wanted():
+            return
+        self.sys_resolution.add_issue(
+            self._watchdog_restart_failed_issue,
+            suggestions=[SuggestionType.EXECUTE_START] if suggest_start else [],
+        )
+        if (
+            not suggest_start
+            and (
+                suggestion := self.sys_resolution.get_suggestion_if_present(
+                    Suggestion(
+                        SuggestionType.EXECUTE_START,
+                        ContextType.ADDON,
+                        reference=self.slug,
+                    )
+                )
+            )
+            and self.sys_resolution.issues_for_suggestion(suggestion)
+            <= {self._watchdog_restart_failed_issue}
+        ):
+            self.sys_resolution.dismiss_suggestion(suggestion)
+
+    def _dismiss_watchdog_restart_failed_issue(self) -> None:
+        """Dismiss watchdog restart failed issue if present."""
+        if issue := self.sys_resolution.get_issue_if_present(
+            self._watchdog_restart_failed_issue
+        ):
+            self.sys_resolution.dismiss_issue(issue)
+
     @Job(
         name=JOB_APP_RESTART_AFTER_PROBLEM,
         throttle_period=WATCHDOG_THROTTLE_PERIOD,
@@ -2120,22 +2198,12 @@ class App(AppModel):
         while True:
             self._watchdog_event_pending = False
             state = await self.instance.current_state()
-            if state in (
-                ContainerState.RUNNING,
-                ContainerState.HEALTHY,
-                ContainerState.STARTING,
-            ):
+            if state in _WATCHDOG_OK_STATES:
                 if self._watchdog_event_pending:
                     continue
                 return
 
-            # Uninstalled, watchdog turned off or stopped by the user. Uninstalled
-            # first, the other checks need the app's stored data.
-            if (
-                self.sys_apps.get_local_only(self.slug) is not self
-                or not self.watchdog
-                or self._manual_stop
-            ):
+            if not self._watchdog_wanted():
                 return
 
             # An uninstall during the restart drops the data the name is read from
@@ -2148,6 +2216,9 @@ class App(AppModel):
                     name,
                     state,
                     attempts,
+                )
+                self._create_watchdog_restart_failed_issue(
+                    suggest_start=state != ContainerState.UNHEALTHY
                 )
                 return
 
@@ -2187,21 +2258,37 @@ class App(AppModel):
                         name,
                         attempts,
                     )
+                    self._create_watchdog_restart_failed_issue()
                     return
             except AppConfigurationInvalidError:
                 _LOGGER.error(
                     "Watchdog cannot restart app %s until its options are fixed",
                     name,
                 )
+                self._create_watchdog_restart_failed_issue(suggest_start=False)
                 return
             except AppsError as err:
                 _LOGGER.error("Watchdog restart of app %s failed!", name)
                 await async_capture_exception(err)
                 if attempts >= WATCHDOG_MAX_ATTEMPTS:
+                    self._watchdog_event_pending = False
+                    try:
+                        state = await self.instance.current_state()
+                    except DockerError:
+                        state = ContainerState.UNKNOWN
+                    if state in _WATCHDOG_OK_STATES:
+                        if self._watchdog_event_pending:
+                            continue
+                        return
+                    if not self._watchdog_wanted():
+                        return
                     _LOGGER.critical(
                         "Watchdog cannot restart app %s, failed all %s attempts",
                         name,
                         attempts,
+                    )
+                    self._create_watchdog_restart_failed_issue(
+                        suggest_start=state != ContainerState.UNHEALTHY
                     )
                     return
 
@@ -2257,6 +2344,27 @@ class App(AppModel):
             self._watchdog_restarting = True
             try:
                 await self._restart_after_problem()
+            except AppsJobError:
+                while True:
+                    self._watchdog_event_pending = False
+                    try:
+                        state = await self.instance.current_state()
+                    except DockerError:
+                        state = event.state
+                    if state in _WATCHDOG_OK_STATES:
+                        if self._watchdog_event_pending:
+                            continue
+                        return
+                    break
+                if not self._watchdog_wanted():
+                    return
+                _LOGGER.error(
+                    "Watchdog rate limit exceeded for app %s",
+                    self.name,
+                )
+                self._create_watchdog_restart_failed_issue(
+                    suggest_start=state != ContainerState.UNHEALTHY
+                )
             finally:
                 self._watchdog_restarting = False
                 self._watchdog_event_pending = False

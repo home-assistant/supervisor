@@ -510,7 +510,7 @@ class APIApps(CoreSysAttributes):
     def stop(self, request: web.Request) -> Awaitable[None]:
         """Stop app."""
         app = self.get_app_for_request(request)
-        return asyncio.shield(app.stop())
+        return asyncio.shield(app.stop(dismiss_watchdog_issue=True))
 
     @api_process
     @require_running_system
