@@ -663,6 +663,7 @@ async def test_api_supervisor_update_no_update_available(
     assert resp.status == 400
     result = await resp.json()
     assert "No supervisor update available" in result["message"]
+    assert result.get("error_key") == "supervisor_no_update_available_error"
     update.assert_not_called()
 
 

@@ -42,7 +42,7 @@ from ..const import (
     UpdateChannel,
 )
 from ..coresys import CoreSysAttributes
-from ..exceptions import APIError
+from ..exceptions import SupervisorNoUpdateAvailableError
 from ..store.validate import repositories
 from ..utils.blockbuster import BlockBusterManager
 from ..utils.sentry import close_sentry, init_sentry
@@ -262,9 +262,7 @@ class APISupervisor(CoreSysAttributes):
         # available (in DEV need_update is always False, so a versionless
         # request is a no-op).
         if version is None and not self.sys_supervisor.need_update:
-            raise APIError(
-                f"No supervisor update available - {self.sys_supervisor.version!s}"
-            )
+            raise SupervisorNoUpdateAvailableError(version=self.sys_supervisor.version)
 
         if not self.sys_dev:
             version = self.sys_updater.version_supervisor
