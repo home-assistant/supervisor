@@ -13,7 +13,6 @@ import logging
 import os
 from pathlib import Path, PurePath
 import re
-import time
 from typing import Any, Final, Self, cast
 
 import aiodocker
@@ -72,7 +71,6 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 MIN_SUPPORTED_DOCKER: Final = AwesomeVersion("24.0.0")
 DOCKER_NETWORK_HOST: Final = "host"
-DISK_USAGE_CACHE_SECONDS: Final = 60
 DISK_USAGE_TIMEOUT: Final = 60
 RE_IMPORT_IMAGE_STREAM = re.compile(r"(^Loaded image ID: |^Loaded image: )(.+)$")
 RE_PORT_CONFLICT_ERROR = re.compile(
@@ -362,7 +360,6 @@ class DockerAPI(CoreSysAttributes):
 
         self._network: DockerNetwork | None = None
         self._info: DockerInfo | None = None
-        self._disk_usage: tuple[float, DockerDiskUsage] | None = None
         self.config: DockerConfig = DockerConfig()
         self._monitor: DockerMonitor = DockerMonitor(coresys, self.docker)
         self._manifest_fetcher: RegistryManifestFetcher = RegistryManifestFetcher(
@@ -930,15 +927,8 @@ class DockerAPI(CoreSysAttributes):
     async def disk_usage(self) -> DockerDiskUsage:
         """Return disk usage of images, containers and build cache.
 
-        The result is cached briefly, computing container sizes is expensive.
         Volumes are left out, sizing them walks every volume.
         """
-        if (
-            self._disk_usage is not None
-            and time.monotonic() - self._disk_usage[0] < DISK_USAGE_CACHE_SECONDS
-        ):
-            return self._disk_usage[1]
-
         try:
             # Docker takes the type filter as a repeated query parameter, which
             # aiodocker's params mapping can't express
@@ -955,9 +945,7 @@ class DockerAPI(CoreSysAttributes):
                 f"Can't read Docker disk usage: {err}", _LOGGER.warning
             ) from err
 
-        usage = DockerDiskUsage.from_dict(data)
-        self._disk_usage = (time.monotonic(), usage)
-        return usage
+        return DockerDiskUsage.from_dict(data)
 
     async def _prune_released_build_cache(
         self, before: dict[str, dict[str, Any]]

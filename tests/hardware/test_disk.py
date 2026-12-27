@@ -458,14 +458,3 @@ def test_get_swap_file_size_unreadable(coresys: CoreSys, tmp_path: Path):
     """Test an unreadable swap list counts as no swap."""
     with patch("supervisor.hardware.disk._PROC_SWAPS", tmp_path / "missing"):
         assert coresys.hardware.disk.get_swap_file_size() == 0
-
-
-def test_get_reserved_space(coresys: CoreSys, tmp_path: Path):
-    """Test reserved space is free blocks that only root may use."""
-    with patch(
-        "supervisor.hardware.disk.os.statvfs",
-        return_value=MagicMock(f_bfree=1500, f_bavail=1000, f_frsize=4096),
-    ) as statvfs:
-        assert coresys.hardware.disk.get_reserved_space(tmp_path) == 500 * 4096
-
-    statvfs.assert_called_once_with(tmp_path)

@@ -7,6 +7,8 @@ from dataclasses import replace
 from datetime import UTC, datetime
 import errno
 import gc
+import logging
+import threading
 import time
 from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, patch
@@ -1029,7 +1031,6 @@ async def test_disk_usage_api_with_custom_depth(
     with (
         patch.object(coresys.hardware.disk, "disk_usage") as mock_disk_usage,
         patch.object(coresys.hardware.disk, "get_dir_sizes") as mock_dir_sizes,
-        patch.object(coresys.hardware.disk, "get_reserved_space", return_value=0),
     ):
         mock_disk_usage.return_value = (1000000000, 500000000, 500000000)
 
@@ -2060,7 +2061,7 @@ def _system_disk_usage_mocks(
     stack = ExitStack()
     disk = coresys.hardware.disk
     stack.enter_context(
-        patch.object(disk, "disk_usage", return_value=(100000, 0, 40000))
+        patch.object(disk, "disk_usage", return_value=(100000, 60000 - reserved, 40000))
     )
     stack.enter_context(
         patch.object(
@@ -2072,7 +2073,6 @@ def _system_disk_usage_mocks(
         )
     )
     stack.enter_context(patch.object(disk, "get_swap_file_size", return_value=swap))
-    stack.enter_context(patch.object(disk, "get_reserved_space", return_value=reserved))
     return stack
 
 
@@ -2175,7 +2175,7 @@ async def test_disk_usage_api_system_breakdown(
                 "used_bytes": 100,
             },
             {"id": "swap", "label": "Swap", "used_bytes": 2000},
-            {"id": "reserved", "label": "Reserved", "used_bytes": 1500},
+            {"id": "reserved", "label": "Reserved by filesystem", "used_bytes": 1500},
             {"id": "other", "label": "Other", "used_bytes": 42970},
         ],
     }
@@ -2266,7 +2266,7 @@ async def test_disk_usage_api_system_breakdown_journal(
     assert (await resp.json())["data"]["children"][0]["children"] == [
         {"id": "swap", "label": "Swap", "used_bytes": 2000},
         *journal,
-        {"id": "reserved", "label": "Reserved", "used_bytes": 1500},
+        {"id": "reserved", "label": "Reserved by filesystem", "used_bytes": 1500},
         {"id": "other", "label": "Other", "used_bytes": other},
     ]
     journald_gateway.get.assert_called_once()
@@ -2316,7 +2316,70 @@ async def test_disk_usage_api_system_breakdown_docker_error(
 
     assert resp.status == 200
     assert (await resp.json())["data"]["children"][0]["children"] == [
-        {"id": "reserved", "label": "Reserved", "used_bytes": 60000},
+        {"id": "reserved", "label": "Reserved by filesystem", "used_bytes": 60000},
         {"id": "other", "label": "Other", "used_bytes": 0},
     ]
     assert "Can't read Docker disk usage" in caplog.text
+
+
+async def test_disk_usage_api_system_breakdown_shared_size_unknown(
+    api_client: TestClient,
+    coresys: CoreSys,
+    build_cache_query: AsyncMock,
+    caplog: pytest.LogCaptureFixture,
+):
+    """Test shared layers are clamped at zero if Docker did not compute them."""
+    build_cache_query.return_value = {
+        "ImageUsage": {
+            "TotalSize": 1000,
+            "Items": [_image(["a:1"], 800, -1, 1), _image(["b:1"], 700, -1, 1)],
+        }
+    }
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="supervisor.api.host"),
+        _system_disk_usage_mocks(coresys),
+    ):
+        resp = await api_client.get("/host/disks/default/usage?max_depth=3")
+
+    assert resp.status == 200
+    images = (await resp.json())["data"]["children"][0]["children"][0]
+    assert images["children"][-1] == {
+        "id": "shared_layers",
+        "label": "Shared layers",
+        "used_bytes": 0,
+    }
+    assert "(1500 bytes) exceeds their total size (1000 bytes)" in caplog.text
+
+
+async def test_disk_usage_api_docker_query_cancelled(
+    api_client: TestClient,
+    coresys: CoreSys,
+    build_cache_query: AsyncMock,
+):
+    """Test the Docker query runs during the directory walk and ends if that fails."""
+    started = threading.Event()
+    cancelled = asyncio.Event()
+
+    async def query(*args: Any, **kwargs: Any) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    def walk(*args: Any) -> None:
+        assert started.wait(5)
+        raise OSError("boom")
+
+    build_cache_query.side_effect = query
+
+    with (
+        _system_disk_usage_mocks(coresys),
+        patch.object(coresys.hardware.disk, "get_dir_sizes", side_effect=walk),
+    ):
+        resp = await api_client.get("/host/disks/default/usage?max_depth=2")
+
+    assert resp.status != 200
+    async with asyncio.timeout(5):
+        await cancelled.wait()

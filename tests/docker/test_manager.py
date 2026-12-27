@@ -1443,22 +1443,6 @@ async def test_disk_usage(
     )
 
 
-async def test_disk_usage_cached(coresys: CoreSys, build_cache_query: AsyncMock):
-    """Test Docker disk usage is cached for a minute."""
-    build_cache_query.return_value = {"ImageUsage": {"TotalSize": 1, "Items": []}}
-
-    with patch("supervisor.docker.manager.time.monotonic") as monotonic:
-        monotonic.return_value = 1000
-        await coresys.docker.disk_usage()
-        monotonic.return_value = 1059
-        await coresys.docker.disk_usage()
-        assert build_cache_query.call_count == 1
-
-        monotonic.return_value = 1061
-        await coresys.docker.disk_usage()
-        assert build_cache_query.call_count == 2
-
-
 @pytest.mark.parametrize(
     ("side_effect", "error"),
     [
@@ -1474,12 +1458,8 @@ async def test_disk_usage_error(
     side_effect: BaseException,
     error: type[DockerError],
 ):
-    """Test Docker disk usage errors are wrapped and not cached."""
+    """Test Docker disk usage errors are wrapped."""
     build_cache_query.side_effect = side_effect
 
     with pytest.raises(error):
         await coresys.docker.disk_usage()
-
-    build_cache_query.side_effect = None
-    build_cache_query.return_value = {"ImageUsage": {"TotalSize": 1, "Items": []}}
-    assert (await coresys.docker.disk_usage()).images_size == 1

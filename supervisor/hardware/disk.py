@@ -2,7 +2,6 @@
 
 import errno
 import logging
-import os
 from pathlib import Path
 import shutil
 from typing import Any
@@ -88,14 +87,6 @@ class HwDisk(CoreSysAttributes):
         Must be run in executor.
         """
         return shutil.disk_usage(path)
-
-    def get_reserved_space(self, path: str | Path) -> int:
-        """Return bytes reserved for root on the filesystem of path.
-
-        Must be run in executor.
-        """
-        stat = os.statvfs(path)
-        return (stat.f_bfree - stat.f_bavail) * stat.f_frsize
 
     def get_swap_file_size(self) -> int:
         """Return total size in bytes of active swap files.

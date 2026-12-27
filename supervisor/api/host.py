@@ -587,7 +587,7 @@ class APIHost(CoreSysAttributes):
 
         disk = self.sys_hardware.disk
 
-        total, _, free = await self.sys_run_in_executor(
+        total, used_without_reserved, free = await self.sys_run_in_executor(
             disk.disk_usage, self.sys_config.path_supervisor
         )
 
@@ -595,19 +595,28 @@ class APIHost(CoreSysAttributes):
         # in used space reporting.
         used = total - free
 
-        known_paths = await self.sys_run_in_executor(
-            disk.get_dir_sizes,
-            {
-                "apps_data": self.sys_config.path_apps_data,
-                "apps_config": self.sys_config.path_app_configs,
-                "media": self.sys_config.path_media,
-                "share": self.sys_config.path_share,
-                "backup": self.sys_config.path_backup,
-                "ssl": self.sys_config.path_ssl,
-                "homeassistant": self.sys_config.path_homeassistant,
-            },
-            max_depth,
-        )
+        docker_task: asyncio.Task[DockerDiskUsage | None] | None = None
+        if max_depth > 1:
+            docker_task = self.sys_create_task(self._docker_disk_usage())
+        try:
+            known_paths = await self.sys_run_in_executor(
+                disk.get_dir_sizes,
+                {
+                    "apps_data": self.sys_config.path_apps_data,
+                    "apps_config": self.sys_config.path_app_configs,
+                    "media": self.sys_config.path_media,
+                    "share": self.sys_config.path_share,
+                    "backup": self.sys_config.path_backup,
+                    "ssl": self.sys_config.path_ssl,
+                    "homeassistant": self.sys_config.path_homeassistant,
+                },
+                max_depth,
+            )
+            docker_usage = await docker_task if docker_task else None
+        finally:
+            if docker_task:
+                docker_task.cancel()
+
         system: dict[str, Any] = {
             "id": "system",
             "label": "System",
@@ -615,7 +624,10 @@ class APIHost(CoreSysAttributes):
         }
         if max_depth > 1:
             system[ATTR_CHILDREN] = await self._system_children(
-                system["used_bytes"], max_depth
+                system["used_bytes"],
+                used - used_without_reserved,
+                docker_usage,
+                max_depth,
             )
 
         return {
@@ -627,18 +639,24 @@ class APIHost(CoreSysAttributes):
             ATTR_CHILDREN: [system, *known_paths],
         }
 
+    async def _docker_disk_usage(self) -> DockerDiskUsage | None:
+        """Return Docker disk usage, or None if Docker can't report it."""
+        try:
+            return await self.sys_docker.disk_usage()
+        except DockerError:
+            return None
+
     async def _system_children(
-        self, system_used: int, max_depth: int
+        self,
+        system_used: int,
+        reserved: int,
+        docker_usage: DockerDiskUsage | None,
+        max_depth: int,
     ) -> list[dict[str, Any]]:
         """Break down the system usage into what can be attributed."""
-        disk = self.sys_hardware.disk
         children: list[dict[str, Any]] = []
 
-        try:
-            docker_usage = await self.sys_docker.disk_usage()
-        except DockerError:
-            pass
-        else:
+        if docker_usage:
             images: dict[str, Any] = {
                 "id": "container_images",
                 "label": "Docker images",
@@ -667,7 +685,7 @@ class APIHost(CoreSysAttributes):
                     "id": "swap",
                     "label": "Swap",
                     "used_bytes": await self.sys_run_in_executor(
-                        disk.get_swap_file_size
+                        self.sys_hardware.disk.get_swap_file_size
                     ),
                 }
             )
@@ -688,10 +706,8 @@ class APIHost(CoreSysAttributes):
         children.append(
             {
                 "id": "reserved",
-                "label": "Reserved",
-                "used_bytes": await self.sys_run_in_executor(
-                    disk.get_reserved_space, self.sys_config.path_supervisor
-                ),
+                "label": "Reserved by filesystem",
+                "used_bytes": reserved,
             }
         )
 
@@ -779,12 +795,20 @@ class APIHost(CoreSysAttributes):
             {"id": group, "label": labels[group], "used_bytes": size}
             for group, size in sizes.items()
         ]
+        unique_size = sum(sizes.values())
+        if unique_size > usage.images_size:
+            # E.g. Docker did not compute the shared size of an image
+            _LOGGER.debug(
+                "Unique size of Docker images (%d bytes) exceeds their total size (%d bytes)",
+                unique_size,
+                usage.images_size,
+            )
         # Layers shared between images are not part of any unique size
         groups.append(
             {
                 "id": "shared_layers",
                 "label": "Shared layers",
-                "used_bytes": max(usage.images_size - sum(sizes.values()), 0),
+                "used_bytes": max(usage.images_size - unique_size, 0),
             }
         )
         return groups
