@@ -126,6 +126,7 @@ from ..utils.dt import utc_from_timestamp
 from ..utils.json import read_json_file, write_json_file
 from ..utils.sentry import async_capture_exception
 from .const import (
+    ATTR_BREAKING_VERSIONS,
     JOB_APP_RESTART_AFTER_PROBLEM,
     OPERATION_INITIATOR_JOBS,
     OPERATION_JOBS,
@@ -735,7 +736,7 @@ class App(AppModel):
         if not self.need_update or not self.auto_update:
             return False
 
-        for version in self.breaking_versions:
+        for version in self.data_store[ATTR_BREAKING_VERSIONS]:
             try:
                 # Must update to latest so if true update crosses a breaking version
                 if self.version < version:
