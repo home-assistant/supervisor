@@ -19,11 +19,16 @@ from typing import Any, Final, Literal, cast
 import aiohttp
 from awesomeversion import AwesomeVersion, AwesomeVersionCompareException
 from deepmerge import Merger
-from securetar import AddFileError, SecureTarFile, atomic_contents_add
+from securetar import (
+    AddFileError,
+    SecureTarFile,
+    atomic_contents_add,
+    backup_tar_filter,
+)
 import voluptuous as vol
 from voluptuous.humanize import humanize_error
 
-from ..backups.utils import backup_tar_filter, reject_unexpected_entries
+from ..backups.utils import reject_unexpected_entries
 from ..bus import EventListener
 from ..const import (
     ATTR_ACCESS_TOKEN,

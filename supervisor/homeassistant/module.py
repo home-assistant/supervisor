@@ -11,11 +11,16 @@ from typing import Any
 from uuid import UUID
 
 from awesomeversion import AwesomeVersion, AwesomeVersionException
-from securetar import AddFileError, SecureTarError, SecureTarFile, atomic_contents_add
+from securetar import (
+    AddFileError,
+    SecureTarError,
+    SecureTarFile,
+    atomic_contents_add,
+    backup_tar_filter,
+)
 import voluptuous as vol
 from voluptuous.humanize import humanize_error
 
-from ..backups.utils import backup_tar_filter
 from ..const import (
     ATTR_ACCESS_TOKEN,
     ATTR_AUDIO_INPUT,
