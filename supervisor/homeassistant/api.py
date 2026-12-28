@@ -39,6 +39,9 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 APP_API_URL = "http://localhost"
 APP_WS_URL = "ws://localhost/api/websocket"
 
+# The Docker client itself only gives up after 15 minutes
+CONTAINER_LOOKUP_TIMEOUT = 10
+
 CORE_UNIX_SOCKET_MIN_VERSION: AwesomeVersion = AwesomeVersion(
     "2026.4.0.dev202603250907"
 )
@@ -46,9 +49,6 @@ GET_CORE_STATE_MIN_VERSION: AwesomeVersion = AwesomeVersion("2023.8.0.dev2023072
 # First nightly after https://github.com/home-assistant/core/pull/176976
 # added the endpoint. Requesting it from a dev build without the endpoint
 # fails gracefully (404 -> None).
-# The Docker client itself only gives up after 15 minutes
-CONTAINER_LOOKUP_TIMEOUT = 10
-
 HTTP_CONFIG_MIN_VERSION: AwesomeVersion = AwesomeVersion("2026.8.0.dev202607280000")
 
 
