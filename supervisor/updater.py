@@ -89,8 +89,13 @@ class Updater(FileConfiguration, CoreSysAttributes):
             )
             await self.reload()
 
-    async def reload(self) -> None:
-        """Update internal data."""
+    async def reload(self, *, auto_update_supervisor: bool = True) -> None:
+        """Update internal data.
+
+        Starts the Supervisor auto update if a newer version is found, unless
+        auto_update_supervisor is False. The update is then left to the next
+        reload.
+        """
         if not self.sys_supervisor.connectivity:
             # If there's no connectivity, delay version fetch until it's back
             if not self._connectivity_listener:
@@ -107,7 +112,11 @@ class Updater(FileConfiguration, CoreSysAttributes):
                 if task := await self.fetch_data():
                     await task
 
-        if self.sys_core.state == CoreState.RUNNING and self.sys_supervisor.need_update:
+        if (
+            auto_update_supervisor
+            and self.sys_core.state == CoreState.RUNNING
+            and self.sys_supervisor.need_update
+        ):
             await self.sys_supervisor.auto_update_supervisor()
 
     async def fetch_data_for_channel(self) -> None:
