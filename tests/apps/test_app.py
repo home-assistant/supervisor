@@ -22,6 +22,7 @@ from securetar import SecureTarArchive, SecureTarFile
 from supervisor.api.sockets import SocketRegistry
 from supervisor.apps.app import App
 from supervisor.apps.const import (
+    ATTR_BREAKING_VERSIONS,
     WATCHDOG_MAX_ATTEMPTS,
     WATCHDOG_RETRY_SECONDS,
     WATCHDOG_THROTTLE_MAX_CALLS,
@@ -3839,6 +3840,37 @@ def test_auto_update_available(install_app_example: App):
         App, "version", new=PropertyMock(return_value=AwesomeVersion("test"))
     ):
         assert install_app_example.auto_update_available is False
+
+
+@pytest.mark.usefixtures("coresys")
+@pytest.mark.parametrize(
+    ("installed", "latest", "expected"),
+    [
+        pytest.param([], ["1.1"], False, id="added_in_latest"),
+        pytest.param([], ["1.2.0"], False, id="latest_is_breaking"),
+        pytest.param(["1.0"], ["1.0", "1.2.0"], False, id="extended_in_latest"),
+        pytest.param(["1.1"], [], True, id="removed_in_latest"),
+    ],
+)
+def test_auto_update_available_uses_latest_breaking_versions(
+    install_app_example: App,
+    installed: list[str],
+    latest: list[str],
+    expected: bool,
+):
+    """Test breaking versions are read from the latest version, not the installed."""
+    install_app_example.auto_update = True
+    install_app_example.data[ATTR_BREAKING_VERSIONS] = [
+        AwesomeVersion(version) for version in installed
+    ]
+    install_app_example.data_store[ATTR_BREAKING_VERSIONS] = [
+        AwesomeVersion(version) for version in latest
+    ]
+
+    with patch.object(
+        App, "version", new=PropertyMock(return_value=AwesomeVersion("1.0"))
+    ):
+        assert install_app_example.auto_update_available is expected
 
 
 @pytest.mark.usefixtures("coresys")
