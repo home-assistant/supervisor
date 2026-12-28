@@ -103,7 +103,12 @@ class HwDisk(CoreSysAttributes):
         return usage
 
     def get_dir_structure_sizes(
-        self, path: Path, max_depth: int = 1, *, check_oserror: bool = True
+        self,
+        path: Path,
+        max_depth: int = 1,
+        *,
+        check_oserror: bool = True,
+        seen_hard_links: set[tuple[int, int]] | None = None,
     ) -> dict[str, Any]:
         """Return a recursive dict of subdirectories and their sizes, only if size > 0.
 
@@ -114,7 +119,13 @@ class HwDisk(CoreSysAttributes):
         documents its checks as local-path-only. Disable it when walking a
         network mount: an I/O error from an unreachable server is that mount's
         problem and must not mark the whole system unhealthy.
+
+        A file with several hard links is counted once, for the first link found.
+        Pass the same `seen_hard_links` set to several calls to extend this across
+        their paths.
         """
+        if seen_hard_links is None:
+            seen_hard_links = set()
 
         size = 0
         if not path.exists():
@@ -145,11 +156,19 @@ class HwDisk(CoreSysAttributes):
                 continue
 
             if not child.is_dir():
+                if stat.st_nlink > 1:
+                    inode = (stat.st_dev, stat.st_ino)
+                    if inode in seen_hard_links:
+                        continue
+                    seen_hard_links.add(inode)
                 size += stat.st_size
                 continue
 
             child_result = self.get_dir_structure_sizes(
-                child, max_depth - 1, check_oserror=check_oserror
+                child,
+                max_depth - 1,
+                check_oserror=check_oserror,
+                seen_hard_links=seen_hard_links,
             )
             if child_result["used_bytes"] > 0:
                 size += child_result["used_bytes"]
@@ -172,13 +191,17 @@ class HwDisk(CoreSysAttributes):
     ) -> list[dict[str, Any]]:
         """Accept a dictionary of `name: Path` and return a dictionary with `name: <size>`.
 
-        Must be run in executor.
+        Hard links are counted once across all paths, so that the sizes add up to
+        the space used on disk. Must be run in executor.
         """
+        seen_hard_links: set[tuple[int, int]] = set()
         return [
             {
                 "id": name,
                 "label": name,
-                **self.get_dir_structure_sizes(path, max_depth),
+                **self.get_dir_structure_sizes(
+                    path, max_depth, seen_hard_links=seen_hard_links
+                ),
             }
             for name, path in request.items()
         ]
