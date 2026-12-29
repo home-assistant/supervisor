@@ -37,6 +37,24 @@ def test_basic_config():
     assert not valid_config["docker_api"]
 
 
+def test_store_config_without_version():
+    """Reject a store config with a null version."""
+    config = load_json_fixture("basic-app-config.json")
+    config["version"] = None
+
+    with pytest.raises(vol.Invalid):
+        vd.SCHEMA_APP_CONFIG(config)
+
+
+def test_system_config_without_version():
+    """Keep loading installed app data with a null version."""
+    config = load_json_fixture("basic-app-config.json")
+    config["version"] = None
+    config["repository"] = "local"
+
+    assert vd.SCHEMA_APP_SYSTEM(config)["version"] is None
+
+
 def test_migration_startup():
     """Migrate Startup Type."""
     config = load_json_fixture("basic-app-config.json")

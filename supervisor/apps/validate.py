@@ -7,6 +7,7 @@ import secrets
 from typing import Any
 import uuid
 
+from awesomeversion import AwesomeVersion
 import voluptuous as vol
 
 from ..const import (
@@ -582,9 +583,18 @@ _SCHEMA_APP_CONFIG = vol.Schema(
 )
 
 
+# version_tag passes None through, which can't be compared for updates. Only
+# store configs reject it, so apps.json files holding one stay loadable.
+_SCHEMA_STORE_APP_CONFIG = _SCHEMA_APP_CONFIG.extend(
+    {vol.Required(ATTR_VERSION): vol.All(version_tag, AwesomeVersion)}
+)
+
+
 def _build_app_config_schema(log: Callable[..., None]):
     """Build the store app config schema, routing advisories through log."""
-    return vol.All(_migrate_app_config(log), _warn_app_config(log), _SCHEMA_APP_CONFIG)
+    return vol.All(
+        _migrate_app_config(log), _warn_app_config(log), _SCHEMA_STORE_APP_CONFIG
+    )
 
 
 # Store app configs are validated on every store reload for every app in every
