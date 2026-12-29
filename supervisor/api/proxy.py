@@ -41,6 +41,8 @@ FORWARD_HEADERS = frozenset(
         "Mcp-Name",
     )
 )
+# Tools define the rest of the name (MCP protocol version 2026-07-28).
+FORWARD_HEADER_PREFIXES = ("mcp-param-",)
 HEADER_HA_ACCESS = "X-Ha-Access"
 
 # Core's "hassio" API endpoints (loopback, hassio_auth, ...) run as the
@@ -54,6 +56,12 @@ CORE_API_DENY: Final = re.compile(r"^hassio(?:/|_)")
 # never be able to reach these, since Core executes them by calling back into the
 # Supervisor with its own, fully privileged token.
 DENIED_WS_TYPE_PREFIXES = ("supervisor/", "hassio/")
+
+
+def _forward_header(name: str) -> bool:
+    """Return whether a request header is forwarded to Core."""
+    name = name.lower()
+    return name in FORWARD_HEADERS or name.startswith(FORWARD_HEADER_PREFIXES)
 
 
 def _command_type(command: Any) -> str | None:
@@ -184,7 +192,7 @@ class APIProxy(CoreSysAttributes):
                 headers={
                     name: value
                     for name, value in request.headers.items()
-                    if name.lower() in FORWARD_HEADERS
+                    if _forward_header(name)
                 },
                 content_type=request.headers.get(CONTENT_TYPE),
                 data=request.content,

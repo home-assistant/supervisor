@@ -962,6 +962,7 @@ async def test_api_proxy_mcp_headers_forwarded(
         "MCP-Protocol-Version",
         "Mcp-Method",
         "Mcp-Name",
+        "Mcp-Param-Region",
     ],
 )
 @pytest.mark.parametrize(
@@ -995,6 +996,7 @@ async def test_api_proxy_forwards_headers_in_any_case(
             headers={
                 "Authorization": "Bearer abc123",
                 "X-Not-Forwarded": "value",
+                "Mcp-Not-Forwarded": "value",
                 spelling(name): "test-value",
             },
         )
@@ -1006,6 +1008,7 @@ async def test_api_proxy_forwards_headers_in_any_case(
     }
     assert forwarded[name.lower()] == "test-value"
     assert "x-not-forwarded" not in forwarded
+    assert "mcp-not-forwarded" not in forwarded
     assert "authorization" not in forwarded
 
 
