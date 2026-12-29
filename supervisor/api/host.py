@@ -659,7 +659,7 @@ class APIHost(CoreSysAttributes):
         if docker_usage:
             images: dict[str, Any] = {
                 "id": "container_images",
-                "label": "Docker images",
+                "label": "Container images",
                 "used_bytes": docker_usage.images_size,
             }
             if max_depth > 2:
@@ -668,12 +668,12 @@ class APIHost(CoreSysAttributes):
                 images,
                 {
                     "id": "containers",
-                    "label": "Docker containers",
+                    "label": "Container containers",
                     "used_bytes": docker_usage.containers_size,
                 },
                 {
                     "id": "build_cache",
-                    "label": "Docker build cache",
+                    "label": "Container build cache",
                     "used_bytes": docker_usage.build_cache_size,
                 },
             ]

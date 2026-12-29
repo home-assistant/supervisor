@@ -2142,7 +2142,7 @@ async def test_disk_usage_api_system_breakdown(
         "children": [
             {
                 "id": "container_images",
-                "label": "Docker images",
+                "label": "Container images",
                 "used_bytes": 3400,
                 "children": [
                     {
@@ -2166,12 +2166,12 @@ async def test_disk_usage_api_system_breakdown(
             },
             {
                 "id": "containers",
-                "label": "Docker containers",
+                "label": "Container containers",
                 "used_bytes": 30,
             },
             {
                 "id": "build_cache",
-                "label": "Docker build cache",
+                "label": "Container build cache",
                 "used_bytes": 100,
             },
             {"id": "swap", "label": "Swap", "used_bytes": 2000},
