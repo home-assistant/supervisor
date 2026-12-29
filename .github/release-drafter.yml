@@ -2,6 +2,22 @@ change-template: "- $CHANGE_REFERENCE $CHANGE_TITLE @$CHANGE_AUTHOR"
 sort-direction: ascending
 
 categories:
+  - type: "pre-include"
+    when:
+      labels:
+        - "breaking-change"
+        - "new-feature"
+        - "bugfix"
+        - "style"
+        - "refactor"
+        - "performance"
+        - "test"
+        - "build"
+        - "ci"
+        - "chore"
+        - "revert"
+        - "dependencies"
+
   - title: ":boom: Breaking Changes"
     when:
       label: "breaking-change"
@@ -50,20 +66,6 @@ categories:
     collapse-after: 1
     when:
       label: "dependencies"
-
-include-labels:
-  - "breaking-change"
-  - "new-feature"
-  - "bugfix"
-  - "style"
-  - "refactor"
-  - "performance"
-  - "test"
-  - "build"
-  - "ci"
-  - "chore"
-  - "revert"
-  - "dependencies"
 
 template: |
 
