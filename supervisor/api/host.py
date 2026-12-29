@@ -668,7 +668,7 @@ class APIHost(CoreSysAttributes):
                 images,
                 {
                     "id": "containers",
-                    "label": "Container containers",
+                    "label": "Containers",
                     "used_bytes": docker_usage.containers_size,
                 },
                 {
