@@ -37,22 +37,30 @@ def test_basic_config():
     assert not valid_config["docker_api"]
 
 
-def test_store_config_without_version():
-    """Reject a store config with a null version."""
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(vd.SCHEMA_APP_CONFIG, id="store"),
+        pytest.param(vd.SCHEMA_APP_SYSTEM, id="system"),
+    ],
+)
+def test_config_without_version(schema: vol.Schema):
+    """Reject an app config with a null version."""
     config = load_json_fixture("basic-app-config.json")
-    config["version"] = None
-
-    with pytest.raises(vol.Invalid):
-        vd.SCHEMA_APP_CONFIG(config)
-
-
-def test_system_config_without_version():
-    """Keep loading installed app data with a null version."""
-    config = load_json_fixture("basic-app-config.json")
-    config["version"] = None
     config["repository"] = "local"
+    schema(config)
 
-    assert vd.SCHEMA_APP_SYSTEM(config)["version"] is None
+    config["version"] = None
+    with pytest.raises(vol.Invalid, match="version"):
+        schema(config)
+
+
+def test_user_config_without_version():
+    """Reject installed app user data with a null version."""
+    vd.SCHEMA_APP_USER({"version": "1.0.1"})
+
+    with pytest.raises(vol.Invalid, match="version"):
+        vd.SCHEMA_APP_USER({"version": None})
 
 
 def test_migration_startup():
