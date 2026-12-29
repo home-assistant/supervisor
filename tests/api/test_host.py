@@ -2166,7 +2166,7 @@ async def test_disk_usage_api_system_breakdown(
             },
             {
                 "id": "containers",
-                "label": "Container containers",
+                "label": "Containers",
                 "used_bytes": 30,
             },
             {
