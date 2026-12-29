@@ -19,6 +19,7 @@ from .data import Device
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 _MOUNTINFO: Path = Path("/proc/self/mountinfo")
+_PROC_SWAPS: Path = Path("/proc/swaps")
 _BLOCK_DEVICE_CLASS = "/sys/class/block/{}"
 _BLOCK_DEVICE_EMMC_LIFE_TIME = "/sys/block/{}/device/life_time"
 _DEVICE_PATH = "/dev/{}"
@@ -86,6 +87,25 @@ class HwDisk(CoreSysAttributes):
         Must be run in executor.
         """
         return shutil.disk_usage(path)
+
+    def get_swap_file_size(self) -> int:
+        """Return total size in bytes of active swap files.
+
+        Swap partitions and zram are left out, they don't live on a filesystem.
+        Must be run in executor.
+        """
+        try:
+            lines = _PROC_SWAPS.read_text(encoding="utf-8").splitlines()[1:]
+        except OSError as err:
+            _LOGGER.debug("Can't read %s: %s", _PROC_SWAPS, err)
+            return 0
+
+        size_kib = 0
+        for line in lines:
+            fields = line.split()
+            if len(fields) == 5 and fields[1] == "file":
+                size_kib += int(fields[2])
+        return size_kib * 1024
 
     def disk_usage_for_mount(self, path: Path) -> tuple[int, int, int] | None:
         """Return (total, used, free) in bytes for a mount path, or None if not mounted.

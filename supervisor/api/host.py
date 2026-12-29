@@ -45,11 +45,16 @@ from ..coresys import CoreSysAttributes
 from ..dbus.const import DBUS_OBJECT_BASE
 from ..dbus.udisks2.block import UDisks2Block
 from ..dbus.udisks2.drive import UDisks2Drive
+from ..docker.const import ADDON_BUILDER_IMAGE
+from ..docker.manager import DockerDiskUsage
+from ..docker.utils import normalize_image_name, split_image_tag
 from ..exceptions import (
     APIDBMigrationInProgress,
     APIError,
     DBusObjectError,
+    DockerError,
     HostContainerLogEpochError,
+    HostError,
     HostJournalGatewaydRequestError,
     HostLogError,
     MountInvalidError,
@@ -582,7 +587,7 @@ class APIHost(CoreSysAttributes):
 
         disk = self.sys_hardware.disk
 
-        total, _, free = await self.sys_run_in_executor(
+        total, used_without_reserved, free = await self.sys_run_in_executor(
             disk.disk_usage, self.sys_config.path_supervisor
         )
 
@@ -590,35 +595,223 @@ class APIHost(CoreSysAttributes):
         # in used space reporting.
         used = total - free
 
-        known_paths = await self.sys_run_in_executor(
-            disk.get_dir_sizes,
-            {
-                "apps_data": self.sys_config.path_apps_data,
-                "apps_config": self.sys_config.path_app_configs,
-                "media": self.sys_config.path_media,
-                "share": self.sys_config.path_share,
-                "backup": self.sys_config.path_backup,
-                "ssl": self.sys_config.path_ssl,
-                "homeassistant": self.sys_config.path_homeassistant,
-            },
-            max_depth,
-        )
+        docker_task: asyncio.Task[DockerDiskUsage | None] | None = None
+        if max_depth > 1:
+            docker_task = self.sys_create_task(self._docker_disk_usage())
+        try:
+            known_paths = await self.sys_run_in_executor(
+                disk.get_dir_sizes,
+                {
+                    "apps_data": self.sys_config.path_apps_data,
+                    "apps_config": self.sys_config.path_app_configs,
+                    "media": self.sys_config.path_media,
+                    "share": self.sys_config.path_share,
+                    "backup": self.sys_config.path_backup,
+                    "ssl": self.sys_config.path_ssl,
+                    "homeassistant": self.sys_config.path_homeassistant,
+                },
+                max_depth,
+            )
+            docker_usage = await docker_task if docker_task else None
+        finally:
+            if docker_task:
+                docker_task.cancel()
+
+        system: dict[str, Any] = {
+            "id": "system",
+            "label": "System",
+            "used_bytes": used - sum(path["used_bytes"] for path in known_paths),
+        }
+        if max_depth > 1:
+            system[ATTR_CHILDREN] = await self._system_children(
+                system["used_bytes"],
+                used - used_without_reserved,
+                docker_usage,
+                max_depth,
+            )
+
         return {
             # this can be the disk/partition ID in the future
             "id": "root",
             "label": "Root",
             "total_bytes": total,
             "used_bytes": used,
-            ATTR_CHILDREN: [
-                {
-                    "id": "system",
-                    "label": "System",
-                    "used_bytes": used
-                    - sum(path["used_bytes"] for path in known_paths),
-                },
-                *known_paths,
-            ],
+            ATTR_CHILDREN: [system, *known_paths],
         }
+
+    async def _docker_disk_usage(self) -> DockerDiskUsage | None:
+        """Return Docker disk usage, or None if Docker can't report it."""
+        try:
+            return await self.sys_docker.disk_usage()
+        except DockerError:
+            return None
+
+    async def _system_children(
+        self,
+        system_used: int,
+        reserved: int,
+        docker_usage: DockerDiskUsage | None,
+        max_depth: int,
+    ) -> list[dict[str, Any]]:
+        """Break down the system usage into what can be attributed."""
+        children: list[dict[str, Any]] = []
+
+        if docker_usage:
+            images: dict[str, Any] = {
+                "id": "container_images",
+                "label": "Container images",
+                "used_bytes": docker_usage.images_size,
+            }
+            if max_depth > 2:
+                images[ATTR_CHILDREN] = self._docker_image_groups(docker_usage)
+            children += [
+                images,
+                {
+                    "id": "containers",
+                    "label": "Containers",
+                    "used_bytes": docker_usage.containers_size,
+                },
+                {
+                    "id": "build_cache",
+                    "label": "Container build cache",
+                    "used_bytes": docker_usage.build_cache_size,
+                },
+            ]
+
+        # Only HAOS guarantees the swap file and the journal are on the data disk
+        if self.sys_os.available:
+            children.append(
+                {
+                    "id": "swap",
+                    "label": "Swap",
+                    "used_bytes": await self.sys_run_in_executor(
+                        self.sys_hardware.disk.get_swap_file_size
+                    ),
+                }
+            )
+            if self.sys_host.logs.available:
+                try:
+                    journal_usage = await self.sys_host.logs.get_disk_usage()
+                except HostError:
+                    pass
+                else:
+                    children.append(
+                        {
+                            "id": "journal",
+                            "label": "Journal",
+                            "used_bytes": journal_usage,
+                        }
+                    )
+
+        children.append(
+            {
+                "id": "reserved",
+                "label": "Reserved by filesystem",
+                "used_bytes": reserved,
+            }
+        )
+
+        attributed = sum(child["used_bytes"] for child in children)
+        if attributed > system_used:
+            # E.g. Docker's data root on another filesystem (Supervised)
+            _LOGGER.debug(
+                "Attributed system usage (%d bytes) exceeds system usage (%d bytes)",
+                attributed,
+                system_used,
+            )
+        children.append(
+            {
+                "id": "other",
+                "label": "Other",
+                "used_bytes": max(system_used - attributed, 0),
+            }
+        )
+        return children
+
+    def _docker_image_groups(self, usage: DockerDiskUsage) -> list[dict[str, Any]]:
+        """Group Docker images by what they belong to, by unique size."""
+        core_versions: list[tuple[str | None, Any]] = [
+            (self.sys_homeassistant.image, self.sys_homeassistant.version),
+            (
+                self.sys_supervisor.image or self.sys_supervisor.default_image,
+                self.sys_supervisor.version,
+            ),
+            *(
+                (plugin.image, plugin.version)
+                for plugin in self.sys_plugins.all_plugins
+            ),
+        ]
+        app_versions: list[tuple[str | None, Any]] = [
+            (app.image, app.version) for app in self.sys_apps.installed
+        ]
+        # Normalized: Docker lists images without the Docker Hub defaults
+        core_images = {
+            normalize_image_name(image) for image, _ in core_versions if image
+        }
+        # Not in core_images: users run other docker:* images, e.g. docker:dind
+        core_current = {
+            (normalize_image_name(image), str(version))
+            for image, version in core_versions
+            if image and version
+        } | {
+            (
+                normalize_image_name(ADDON_BUILDER_IMAGE),
+                self.sys_docker.info.builder_version_tag,
+            )
+        }
+        app_images = {normalize_image_name(image) for image, _ in app_versions if image}
+        app_current = {
+            (normalize_image_name(image), str(version))
+            for image, version in app_versions
+            if image and version
+        }
+
+        labels = {
+            "core_images": "Home Assistant images",
+            "app_images": "App images",
+            "other_images": "Other images",
+            "unused_images": "Unused images",
+        }
+        sizes = dict.fromkeys(labels, 0)
+        for image in usage.images:
+            tags = {
+                (normalize_image_name(tag), split_image_tag(tag)[1])
+                for tag in image.repo_tags
+            }
+            repositories = {repository for repository, _ in tags}
+            # Containers is -1 when Docker did not count them; assume in use
+            in_use = image.containers != 0
+            if tags & core_current or (in_use and repositories & core_images):
+                group = "core_images"
+            elif tags & app_current or (in_use and repositories & app_images):
+                group = "app_images"
+            elif in_use:
+                group = "other_images"
+            else:
+                group = "unused_images"
+            sizes[group] += image.unique_size
+
+        groups = [
+            {"id": group, "label": labels[group], "used_bytes": size}
+            for group, size in sizes.items()
+        ]
+        unique_size = sum(sizes.values())
+        if unique_size > usage.images_size:
+            # E.g. Docker did not compute the shared size of an image
+            _LOGGER.debug(
+                "Unique size of Docker images (%d bytes) exceeds their total size (%d bytes)",
+                unique_size,
+                usage.images_size,
+            )
+        # Layers shared between images are not part of any unique size
+        groups.append(
+            {
+                "id": "shared_layers",
+                "label": "Shared layers",
+                "used_bytes": max(usage.images_size - unique_size, 0),
+            }
+        )
+        return groups
 
     async def _mount_disk_usage_data(
         self, request: web.Request, name: str

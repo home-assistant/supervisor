@@ -187,6 +187,33 @@ class LogsControl(CoreSysAttributes):
 
         return self._boot_ids
 
+    async def get_disk_usage(self) -> int:
+        """Get disk space in bytes used by the journal files."""
+        try:
+            async with self.journald_logs(
+                path="/machine",
+                accept=LogFormat.JSON,
+                timeout=ClientTimeout(total=20),
+            ) as resp:
+                if resp.status != 200:
+                    raise HostLogError(
+                        f"Got HTTP {resp.status} from /machine.", _LOGGER.warning
+                    )
+                text = await resp.text()
+        except (ClientError, TimeoutError) as err:
+            raise HostLogError(
+                "Could not get journal disk usage from systemd-journal-gatewayd",
+                _LOGGER.warning,
+            ) from err
+
+        try:
+            return int(json.loads(text)["usage"])
+        except (ValueError, KeyError, TypeError) as err:
+            raise HostLogError(
+                "Invalid journal disk usage from systemd-journal-gatewayd",
+                _LOGGER.warning,
+            ) from err
+
     async def get_identifiers(self) -> list[str]:
         """Get syslog identifiers."""
         try:

@@ -854,10 +854,7 @@ class DockerApp(DockerInterface):
 
         app_image_tag = f"{image or self.app.image}:{version!s}"
 
-        docker_version = self.sys_docker.info.version
-        builder_version_tag = (
-            f"{docker_version.major}.{docker_version.minor}.{docker_version.micro}-cli"
-        )
+        builder_version_tag = self.sys_docker.info.builder_version_tag
 
         # app_builder is the new name used for the builder container but existing containers
         # created by older versions of Supervisor might still use addon_builder
