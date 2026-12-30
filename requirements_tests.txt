@@ -1,5 +1,5 @@
 astroid==4.4.2
-coverage==7.18.0
+coverage==7.18.1
 mypy==2.5.0
 pre-commit==4.7.0
 pylint==4.2.1
