@@ -292,11 +292,13 @@ class GitRepo(CoreSysAttributes):
                     """Fetch from origin and check if changed."""
                     # This property access is I/O bound
                     branch = repo.active_branch.name
-                    repo.remotes.origin.fetch(
-                        **{"update-shallow": True, "depth": 1}  # type: ignore[arg-type]
-                    )
-                    changed = repo.commit(branch) != repo.commit(f"origin/{branch}")
-                    return branch, changed
+                    # Use the git CLI here, GitPython's own parsing of fetch
+                    # output and refs only supports SHA-1 object ids
+                    repo.git.fetch("origin", update_shallow=True, depth=1)
+                    local, remote = repo.git.rev_parse(
+                        branch, f"origin/{branch}"
+                    ).splitlines()
+                    return branch, local != remote
 
                 # Download data and check for changes
                 branch, changed = await self.sys_run_in_executor(_fetch_and_check)
