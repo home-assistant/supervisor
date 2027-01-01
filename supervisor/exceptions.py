@@ -363,6 +363,20 @@ class SupervisorUnknownError(SupervisorError, APIUnknownSupervisorError):
     message_template = "An unknown error occurred with Supervisor"
 
 
+class SupervisorNoUpdateAvailableError(SupervisorError, APIError):
+    """Raise when no supervisor update is available."""
+
+    error_key = "supervisor_no_update_available_error"
+    message_template = "No supervisor update available - {version}"
+
+    def __init__(
+        self, logger: Callable[..., None] | None = None, *, version: str
+    ) -> None:
+        """Initialize exception."""
+        self.extra_fields = {"version": version}
+        super().__init__(None, logger)
+
+
 class SupervisorStatsTimeoutError(SupervisorError, APIInternalServerError):
     """Raise when fetching stats for Supervisor times out."""
 
