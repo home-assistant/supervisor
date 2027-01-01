@@ -7,6 +7,7 @@ import secrets
 from typing import Any
 import uuid
 
+from awesomeversion import AwesomeVersion
 import voluptuous as vol
 
 from ..const import (
@@ -468,11 +469,14 @@ def _migrate_app_config(log: Callable[..., None]):
     return _migrate
 
 
+# version_tag passes None through, which can't be compared for updates
+_app_version = vol.All(version_tag, AwesomeVersion)
+
 # pylint: disable=no-value-for-parameter
 _SCHEMA_APP_CONFIG = vol.Schema(
     {
         vol.Required(ATTR_NAME): str,
-        vol.Required(ATTR_VERSION): version_tag,
+        vol.Required(ATTR_VERSION): _app_version,
         vol.Required(ATTR_SLUG): vol.Match(RE_SLUG_FIELD),
         vol.Required(ATTR_DESCRIPTON): str,
         vol.Required(ATTR_ARCH): [vol.In(ARCH_ALL_COMPAT)],
@@ -633,7 +637,7 @@ SCHEMA_APP_TRANSLATIONS = vol.Schema(
 # pylint: disable=no-value-for-parameter
 SCHEMA_APP_USER = vol.Schema(
     {
-        vol.Required(ATTR_VERSION): version_tag,
+        vol.Required(ATTR_VERSION): _app_version,
         vol.Optional(ATTR_IMAGE): docker_image,
         vol.Optional(ATTR_UUID, default=lambda: uuid.uuid4().hex): uuid_match,
         vol.Optional(ATTR_ACCESS_TOKEN): token,
@@ -686,7 +690,7 @@ SCHEMA_APP_BACKUP = vol.Schema(
         vol.Required(ATTR_USER): SCHEMA_APP_USER,
         vol.Required(ATTR_SYSTEM): SCHEMA_APP_SYSTEM,
         vol.Required(ATTR_STATE): vol.Coerce(AppState),
-        vol.Required(ATTR_VERSION): version_tag,
+        vol.Required(ATTR_VERSION): _app_version,
     },
     extra=vol.REMOVE_EXTRA,
 )
