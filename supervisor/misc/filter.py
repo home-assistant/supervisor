@@ -70,8 +70,8 @@ def filter_data(coresys: CoreSys, event: Event, hint: Hint) -> Event | None:
 
     # Repository URLs can contain user-supplied credentials for private
     # repositories. Remove credentials from event strings which can contain
-    # such URLs: exception messages (including git stderr in GitPython
-    # exceptions), log messages and breadcrumbs.
+    # such URLs: exception messages (including git stderr),
+    # log messages and breadcrumbs.
     for exc_entry in cast(dict, event.get("exception", {})).get("values", []):
         if exc_entry.get("value"):
             exc_entry["value"] = sanitize_url_credentials(exc_entry["value"])
