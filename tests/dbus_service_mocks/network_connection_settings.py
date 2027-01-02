@@ -87,19 +87,8 @@ SETTINGS_1_FIXTURE: dict[str, dict[str, Variant]] = settings_update(
             "uuid": Variant("s", "0c23631e-2118-355c-bbb0-8943229cb0d6"),
         },
         "ipv4": {
-            "address-data": Variant(
-                "aa{sv}",
-                [
-                    {
-                        "address": Variant("s", "192.168.2.148"),
-                        "prefix": Variant("u", 24),
-                    }
-                ],
-            ),
-            "addresses": Variant("aau", [[2483202240, 24, 0]]),
             "dns": Variant("au", [16951488]),
             "dns-data": Variant("as", ["192.168.2.1"]),
-            "gateway": Variant("s", "192.168.2.1"),
             "method": Variant("s", "auto"),
             "route-data": Variant(
                 "aa{sv}",
