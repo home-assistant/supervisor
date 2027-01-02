@@ -20,6 +20,10 @@ JOB_RUN_AUTOFIX = "resolution_fixup_run_autofix"
 MINIMUM_FREE_SPACE_THRESHOLD = 2
 MINIMUM_FULL_BACKUPS = 2
 
+# An app or integration logging 1 line/s or more fills flash storage with journal writes
+EXCESSIVE_LOGGING_WINDOW = 600
+EXCESSIVE_LOGGING_LINES = 600
+
 DNS_CHECK_HOST = "_checkdns.home-assistant.io"
 DNS_ERROR_NO_DATA = 1
 
@@ -108,6 +112,7 @@ class IssueType(StrEnum):
     DNS_SERVER_IPV6_ERROR = "dns_server_ipv6_error"
     DOCKER_CONFIG = "docker_config"
     DOCKER_RATELIMIT = "docker_ratelimit"
+    EXCESSIVE_LOGGING = "excessive_logging"
     FATAL_ERROR = "fatal_error"
     FREE_SPACE = "free_space"
     IPV4_CONNECTION_PROBLEM = "ipv4_connection_problem"

@@ -22,6 +22,22 @@ def _strip_ansi_colors(message: str) -> str:
     return _RE_ANSI_CSI_COLORS_PATTERN.sub("", message)
 
 
+# Python logging format of Home Assistant Core: date time LEVEL (thread) [logger] message
+_RE_PYTHON_LOG_LOGGER = re.compile(r"^\S+ \S+ [A-Z]+ \([^)]*\) \[([\w.]+)\]")
+
+
+def log_line_source(message: str) -> str | None:
+    """Return the integration or library a Python log line comes from."""
+    if not (match := _RE_PYTHON_LOG_LOGGER.match(_strip_ansi_colors(message))):
+        return None
+    parts = match.group(1).split(".")
+    if parts[0] == "custom_components" and len(parts) > 1:
+        return parts[1]
+    if parts[:2] == ["homeassistant", "components"] and len(parts) > 2:
+        return parts[2]
+    return parts[0]
+
+
 def formatter(required_fields: list[str]):
     """Decorate journal entry formatters with list of required fields.
 

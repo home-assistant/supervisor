@@ -14,6 +14,7 @@ from supervisor.utils.systemd_journal import (
     journal_plain_formatter,
     journal_timestamp_formatter,
     journal_verbose_formatter,
+    log_line_source,
 )
 
 from tests.common import load_fixture
@@ -541,3 +542,35 @@ async def test_parsing_multiple_color_codes():
     )
     _, line = await anext(journal_logs_reader(journal_logs, no_colors=True))
     assert line == "Red Green Blue"
+
+
+@pytest.mark.parametrize(
+    ("message", "source"),
+    [
+        pytest.param(
+            "2026-12-15 16:23:40.239+00:00 WARNING (MainThread) [homeassistant.components.zha.core] Device left",
+            "zha",
+            id="integration",
+        ),
+        pytest.param(
+            "2026-12-15 16:23:40.239+00:00 DEBUG (MainThread) [custom_components.noisy.sensor] Polled",
+            "noisy",
+            id="custom_integration",
+        ),
+        pytest.param(
+            "\x1b[33m2026-12-15 16:23:40.239+00:00 WARNING (SyncWorker_3) [zigpy.application] Retry\x1b[0m",
+            "zigpy",
+            id="library_coloured",
+        ),
+        pytest.param(
+            "2026-12-15 16:23:40.239+00:00 INFO (MainThread) [homeassistant.core] Started",
+            "homeassistant",
+            id="core",
+        ),
+        pytest.param("Traceback (most recent call last):", None, id="not_a_header"),
+        pytest.param("logtest line 42", None, id="plain_app_line"),
+    ],
+)
+def test_log_line_source(message: str, source: str | None):
+    """Test finding the integration or library of a Python log line."""
+    assert log_line_source(message) == source
